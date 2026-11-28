@@ -58,7 +58,7 @@ function referenceFor(pack, params) {
 	const height = Math.max(0, Math.min(1, Number(params.rawAnatomy?.height ?? params.height ?? 0.5)));
 	const native = {
 		gender: params.gender, weight: params.weight, muscle: params.muscle,
-		height, breast_size: params.breast_size, firmness: params.firmness,
+		height, breast_size: params.breast_size, firmness: 0.5,
 	};
 	const key = JSON.stringify(native);
 	if (!REFERENCES.has(key)) {

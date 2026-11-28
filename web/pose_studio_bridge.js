@@ -57,7 +57,7 @@ const buttonCss =
 // morph que daba un cuerpo plano y sin pecho.
 const DEFAULT_ANATOMY = {
 	gender: 0, age: 30, weight: 0.5,
-	bust: 0.75, firmness: 0.5, waist: 0.35, stomach: 0.5,
+	bust: 0.75, firmness: 0.5, bustRound: 0, waist: 0.35, stomach: 0.5,
 	hips: 0.65, glutes: 0.6, gluteWidth: 0.5, gluteHeight: 0.5, headSize: 0.45,
 	thighLength: 0.5, calfLength: 0.5,
 	handGripL: 0.5, handGripR: 0.5, handSize: 0.5, footSize: 0.5,
@@ -248,6 +248,7 @@ function characterGeometrySignature(params, visibility) {
 		localDeform,
 		rawAnatomy: {
 			bust: params.rawAnatomy?.bust,
+			bustRound: params.rawAnatomy?.bustRound,
 			height: params.rawAnatomy?.height,
 		},
 	});
@@ -366,7 +367,10 @@ function outlineWidthFor(camera, target, viewportPx, px = 1.6) {
 }
 
 function solveCharacterGeometry(pack, params, visibility) {
-	const solved = solveMorph(pack, params);
+	// La firmeza se aplica como traslado rígido de la copa en buildCustomMorphs.
+	// El morph nativo maxfirmness/minfirmness estira la mama (la convierte en
+	// gota al bajar o la despega al subir), así que se neutraliza aquí.
+	const solved = solveMorph(pack, { ...params, firmness: 0.5 });
 	const staticData = buildStaticModelData(pack, solved.includeGenitals);
 	applyAgeProportions(pack, solved, staticData, params);
 	const originalBonePositions = solved.bonePositions.slice();
@@ -960,7 +964,7 @@ function sliderRow(panel, label, key, state, onInput) {
 	const input = document.createElement("input");
 	input.type = "range";
 	const RANGES = {
-		gender: [0, 1], age: [1, 90], weight: [0, 1],
+		gender: [0, 1], age: [1, 90], weight: [0, 1], bust: [0, 5], bustRound: [0, 1], firmness: [0, 1],
 		posX: [-MOVE_LIMIT, MOVE_LIMIT], posY: [-MOVE_LIMIT, MOVE_LIMIT], posZ: [-MOVE_LIMIT, MOVE_LIMIT],
 		rotationY: [-180, 180],
 		handLPosX: [-4, 4], handLPosY: [-4, 4], handLPosZ: [-4, 4],
@@ -1554,11 +1558,12 @@ export async function openPoseStudio3D(node) {
 		["weight", "Peso", "0 delgado → 1 obeso; morf nativo + vientre", "Cuerpo"],
 		["height", "Altura", "", "Cuerpo"],
 		["width", "Anchura", "Escala global en X, como Altura pero de lado a lado", "Cuerpo"],
-		["bust", "Pecho tamaño", "Copa nativa de MakeHuman (maxcup/mincup); por encima de 1 crece con margen extra", "Cuerpo"],
-		["firmness", "Pecho firmeza", "Firmeza nativa de la copa (maxfirmness/minfirmness)", "Cuerpo"],
+		["bust", "Pecho tamaño", "0 = copa mínima nativa, ~2.5 = copa media, 5 = copa enorme redonda; por encima de la copa nativa el pecho se infla desde su propia superficie (dos mamas separadas, sin repisa)", "Cuerpo"],
+		["firmness", "Pecho firmeza", "0 = la mama cae y se apoya; 1 = sube y se sostiene. Desplaza la copa entera arriba/abajo sin deformarla", "Cuerpo"],
+		["bustRound", "Pecho redondez", "0 = copa natural; 1 = copa circular tipo esfera, con el frente redondeado y más vuelo hacia delante (el tamaño lo fija Pecho tamaño)", "Cuerpo"],
 		["waist", "Cintura", "", "Cuerpo"],
 		["stomach", "Estómago", "Abdomen alto, crece hacia delante y en anchura", "Cuerpo"],
-		["hips", "Cadera", "", "Cuerpo"],
+		["hips", "Cadera", "Ensancha la pelvis y el trocánter; el muslo de debajo lo controla el grosor de muslos", "Cuerpo"],
 		["glutes", "Glúteos largo", "Proyección de los glúteos hacia atrás", "Cuerpo"],
 		["gluteWidth", "Glúteos ancho", "Anchura de los glúteos sin cambiar su proyección", "Cuerpo"],
 		["gluteHeight", "Glúteos alto", "Volumen vertical de los glúteos sin desplazarlos", "Cuerpo"],
@@ -1566,7 +1571,7 @@ export async function openPoseStudio3D(node) {
 		["legLength", "Largo piernas", "", "Piernas y pies"],
 		["armThickness", "Grosor brazos", "", "Brazos"],
 		["thighLength", "Largo muslos", "Alarga el muslo y desplaza rodilla, pantorrilla y pie", "Piernas y pies"],
-		["thighThickness", "Grosor muslos", "", "Piernas y pies"],
+		["thighThickness", "Grosor muslos", "Engorda el muslo a lo largo de todo su recorrido, incluido el trocánter y con un desvanecido largo hacia la rodilla (silueta cadera-muslo continua), sin mover la rodilla", "Piernas y pies"],
 		["calfLength", "Largo pantorrillas", "Alarga la pantorrilla y desplaza tobillo y pie", "Piernas y pies"],
 		["calfThickness", "Grosor pantorrillas", "", "Piernas y pies"],
 		["handSize", "Tamaño manos", "Escala de ambas manos y dedos", "Manos"],
@@ -1626,6 +1631,7 @@ export async function openPoseStudio3D(node) {
 				handRRing: slot.anatomy?.handRRing ?? 0.25,
 				handRPinky: slot.anatomy?.handRPinky ?? 0.25,
 				stomach: slot.anatomy?.stomach ?? 0.5,
+				bustRound: slot.anatomy?.bustRound ?? 0,
 				handSize: slot.anatomy?.handSize ?? 0.5,
 				footSize: slot.anatomy?.footSize ?? 0.5,
 				handLPosX: slot.anatomy?.handLPosX ?? 0,

@@ -7,7 +7,7 @@
 // espalda y las caderas el estómago.
 
 export const ANATOMY_KEYS = [
-	"age", "weight", "height", "width", "bust", "firmness", "waist", "stomach", "hips", "glutes", "gluteWidth", "gluteHeight",
+	"age", "weight", "height", "width", "bust", "firmness", "bustRound", "waist", "stomach", "hips", "glutes", "gluteWidth", "gluteHeight",
 	"armLength", "legLength", "armThickness", "thighThickness", "thighLength",
 	"calfThickness", "calfLength", "handSize", "footSize", "handGripL", "handGripR",
 	"handLSpread", "handLThumb", "handLIndex", "handLMiddle", "handLRing", "handLPinky",
@@ -26,7 +26,7 @@ export const ANATOMY_KEYS = [
 // para que no queden valores del maniquí anterior.
 const preset = (o = {}) => ({
 	gender: 0, age: 30, weight: 0.5, height: 0.6, width: 0.5,
-	bust: 0.5, firmness: 0.5, waist: 0.5, stomach: 0.5, hips: 0.5,
+	bust: 0.5, firmness: 0.5, bustRound: 0, waist: 0.5, stomach: 0.5, hips: 0.5,
 	glutes: 0.5, gluteWidth: 0.5, gluteHeight: 0.5,
 	armLength: 0.5, legLength: 0.5, armThickness: 0.5,
 	thighThickness: 0.5, thighLength: 0.5, calfThickness: 0.5, calfLength: 0.5,

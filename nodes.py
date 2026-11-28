@@ -4706,6 +4706,9 @@ _MIKA_TANGENT_PRESETS = {
     # Primera etapa intermedia: mas obediencia al prompt que el exacto, con la
     # misma segunda etapa de refinado de Agahari.
     "agahari (creativo inter)": dict(zip(_MIKA_TANGENT_KEYS, (0.98, 0.34, 0.002, 0.62, 0.50, 0.14, 0.10))),
+    # Curva personal del usuario: end 0.002 para evitar el acabado plastico,
+    # pivotes amplios y cola de refino para lineas y anatomia.
+    "Mi Fav": dict(zip(_MIKA_TANGENT_KEYS, (0.98, 0.30, 0.002, 0.66, 0.42, 0.15, 0.12))),
 }
 _MIKA_TANGENT_PRESET_NAMES = list(_MIKA_TANGENT_PRESETS)
 

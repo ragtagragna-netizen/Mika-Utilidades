@@ -53,6 +53,34 @@ function meshNeighbors(pack, staticData, count) {
 	return neighbors;
 }
 
+// Normales por vértice de la malla actual: se usan para inflar el pecho a lo
+// largo de la superficie (no en un eje global) y que la copa crezca en redondo.
+function meshVertexNormals(vertices, indices, count) {
+	const normals = new Float32Array(count * 3);
+	for (let i = 0; i < indices.length; i += 3) {
+		const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3;
+		const abx = vertices[b] - vertices[a];
+		const aby = vertices[b + 1] - vertices[a + 1];
+		const abz = vertices[b + 2] - vertices[a + 2];
+		const acx = vertices[c] - vertices[a];
+		const acy = vertices[c + 1] - vertices[a + 1];
+		const acz = vertices[c + 2] - vertices[a + 2];
+		const nx = aby * acz - abz * acy;
+		const ny = abz * acx - abx * acz;
+		const nz = abx * acy - aby * acx;
+		normals[a] += nx; normals[a + 1] += ny; normals[a + 2] += nz;
+		normals[b] += nx; normals[b + 1] += ny; normals[b + 2] += nz;
+		normals[c] += nx; normals[c + 1] += ny; normals[c + 2] += nz;
+	}
+	for (let i = 0; i < normals.length; i += 3) {
+		const len = Math.hypot(normals[i], normals[i + 1], normals[i + 2]) || 1;
+		normals[i] /= len;
+		normals[i + 1] /= len;
+		normals[i + 2] /= len;
+	}
+	return normals;
+}
+
 // Mantiene los pivotes sobre la malla alargada: el siguiente tramo recibe el
 // desplazamiento completo del anterior, pero conserva su propia longitud.
 export function adjustLimbLengthBonePositions(bonePositions, boneNames, localDeform = {}) {
@@ -240,16 +268,39 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				dx /= len; dy /= len; dz /= len;
 				const px = x - a.hx, py = y - a.hy, pz = z - a.hz;
 				const along = px * dx + py * dy + pz * dz;
-				// El volumen del muslo se concentra en su unión con la cadera y
-				// desaparece antes de la rodilla, en lugar de inflar toda la pierna.
-				const upperGate = smooth((along / len - 0.12) / 0.38);
-				let pelvisMix = 0;
-				for (let j = 0; j < 4; j++) if (byName.get(skin[o + j]) === "pelvis") pelvisMix += weights[o + j];
-				const flexionGuard = (1 - pelvisMix * 0.95) * (1 - smooth(Math.abs(x) / (0.025 * span)));
-				delta("thigh", i,
-					(px - dx * along) * (fThigh - 1) * w * upperGate * flexionGuard,
-					(py - dy * along) * (fThigh - 1) * w * upperGate * flexionGuard * 0.25,
-					(pz - dz * along) * (fThigh - 1) * w * upperGate * flexionGuard);
+				const u = along / len;
+				// El grosor recorre el muslo entero: arranca por debajo de la
+				// cadera (el slider no debe inflar la pelvis) y se apaga poco a
+				// poco hacia la rodilla. El desvanecido es largo (más de medio
+				// fémur) para que la silueta exterior sea una curva continua: con
+				// un corte corto justo encima de la rodilla aparecía un escalón.
+				const alongGate = smoothstep((u - 0.14) / 0.06) *
+					(1 - smoothstep((u - 0.35) / 0.55));
+				// Los vértices que pesan sobre todo en la pelvis no acompañan al
+				// muslo: la cadera conserva su forma.
+				let pelvisMix = 0, thighMix = 0;
+				for (let j = 0; j < 4; j++) {
+					const boneName = byName.get(skin[o + j]);
+					if (boneName === "pelvis") pelvisMix += weights[o + j];
+					if (boneName === "thigh_l" || boneName === "thigh_r") thighMix += weights[o + j];
+				}
+				const hipGuard = smoothstep((thighMix - pelvisMix) / 0.4);
+				// La cara interna crece menos que la externa para que los muslos
+				// no se fundan en la entrepierna; la transición es continua.
+				const radialX = px - dx * along;
+				const inward = Math.max(0, Math.min(1, ((x >= 0 ? -1 : 1) * radialX) / (0.05 * span)));
+				const innerScale = 1 - 0.65 * inward;
+				// Reparto con la cadera: el muslo manda de la mitad del muslo
+				// hacia abajo y la cadera de la articulación hacia arriba, con
+				// un cruce suave para que la silueta no haga escalón.
+				const thighBlend = smoothstep((u - 0.10) / 0.20);
+				const g = alongGate * hipGuard * innerScale * thighBlend;
+				if (g > 0) {
+					delta("thigh", i,
+						(px - dx * along) * (fThigh - 1) * w * g,
+						(py - dy * along) * (fThigh - 1) * w * g * 0.25,
+						(pz - dz * along) * (fThigh - 1) * w * g);
+				}
 			}
 
 			if (C.calf.includes(name) && fCalf !== 1) {
@@ -449,14 +500,17 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 		}
 	}
 
-	const accumulateNativeTarget = (out, target, factors, scale = 1) => {
+	const accumulateNativeTarget = (out, target, factors, scale = 1, sagDamp = 0) => {
 		let weight = scale;
 		for (const factor of target.factorValues) weight *= factors[factor] ?? 0;
 		if (Math.abs(weight) < 0.001) return;
 		for (let i = 0; i < target.count; i++) {
 			const vo = target.indices[i] * 3, d = i * 3;
+			const dy = target.deltas[d + 1] * weight;
 			out[vo] += target.deltas[d] * weight;
-			out[vo + 1] += target.deltas[d + 1] * weight;
+			// sagDamp > 0 recorta solo la caída (Y negativa): la copa crece
+			// hacia delante y a los lados sin venirse abajo.
+			out[vo + 1] += dy < 0 ? dy * (1 - sagDamp) : dy;
 			out[vo + 2] += target.deltas[d + 2] * weight;
 		}
 	};
@@ -484,27 +538,304 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	// ------------------------------------------------------------------
 	// Pecho
 	// ------------------------------------------------------------------
-	// Mismo enfoque que VNCCS_Utils: el pecho lo genera el morph pack nativo de
-	// MakeHuman con SOLO dos sliders, y sin ninguna deformación procedural:
+	// El pecho lo genera el morph pack nativo de MakeHuman con dos sliders:
 	//   - tamaño  → breast_size (targets nativos maxcup / mincup)
-	//   - firmeza → firmness    (targets nativos maxfirmness / minfirmness)
-	// `solveMorph` ya aplica esos targets para breast_size 0..1. Por encima del
-	// máximo nativo (bust > 1) se añade otra capa del MISMO target maxcup,
-	// escalada linealmente, para que el slider tenga un margen de crecimiento
-	// extra. No se toca vientre, espalda, cara ni brazos: los deltas nativos ya
-	// están delimitados a la piel del pecho, así que la deformación es local por
-	// construcción.
+	//   - firmeza → traslado rígido de la copa (ver más abajo)
+	// `solveMorph` ya aplica breast_size para 0..1 (la copa natural). Por
+	// encima de 1 el target nativo crece como una cuña con repisa horizontal,
+	// así que el volumen extra se infla desde la propia superficie de la mama:
+	// cada vértice se empuja a lo largo de su normal, con un peso que vale 1
+	// dentro de la copa y se apaga por fuera con una caída direccional (ancha
+	// hacia el hombro, corta hacia abajo y el centro). Así la mama crece como
+	// una esfera pegada al torso (contorno circular de frente y de perfil,
+	// como en las referencias) sin fundirse con la otra: el peso es por lado y
+	// la cara medial no cruza la línea media.
 	const bustRaw = Math.max(0, Number(raw.bust ?? 0.5));
-	// Margen de crecimiento por encima del máximo nativo: el slider llega a 2.5,
-	// así que por encima de 1 se suma hasta media copa más del mismo target
-	// maxcup (×1.5 del máximo nativo). Es un margen pequeño a propósito: seguir
-	// extrapolando el morph nativo pliega caras en la zona de la areola.
-	const cupExtra = Math.max(0, Math.min(0.5, (bustRaw - 1) / 3));
-	if (cupExtra > 0) {
+	// Margen de crecimiento por encima del máximo nativo. La mitad del slider
+	// (2.5) debe quedar en una copa media y el máximo (5) en la copa enorme,
+	// así que el volumen extra crece al cuadrado y se concentra en la segunda
+	// mitad: 0 en 1, ~0.56 en 2.5 y 4 en 5.
+	const cupT = Math.max(0, Math.min(1, (bustRaw - 1) / 4));
+	const cupExtra = 4 * cupT * cupT;
+	// Redondez: 0 deja la mama algo en gota; 1 la redondea como una esfera
+	// (más vuelo en el polo superior y en la base). Es independiente del
+	// tamaño: se aplica también con la copa nativa.
+	const roundness = Math.max(0, Math.min(1, Number(raw.bustRound ?? 0)));
+	// Firmeza: traslado rígido de la copa (arriba/abajo). Se calcula antes del
+	// gate porque también tiene que activar el bloque con el pecho pequeño.
+	const firmRaw = Math.max(0, Math.min(1, Number(raw.firmness ?? params.firmness ?? 0.5)));
+	const firmDelta = (firmRaw - 0.5) * 2;
+	// Escala con el tamaño: no tiene sentido desplazar una copa diminuta.
+	const firmScale = Math.min(1, bustRaw);
+	if (cupExtra > 0.001 || roundness > 0.001 || Math.abs(firmDelta) * firmScale > 0.001) {
 		const cupFactors = calculateMorphFactors({ ...params, breast_size: 1 });
+		// Campo nativo unitario: mide cuánto pertenece cada vértice a la copa
+		// (0 en la raíz y el pliegue, 1 en el pezón).
+		const unit = new Float32Array(count * 3);
+		const cupRegion = new Uint8Array(count);
 		for (const target of pack.targets) {
 			if (!target.factorValues.includes("maxcup")) continue;
-			accumulateNativeTarget(verts, target, cupFactors, cupExtra);
+			accumulateNativeTarget(unit, target, cupFactors, 1);
+			for (let i = 0; i < target.count; i++) cupRegion[target.indices[i]] = 1;
+		}
+		const cupField = new Float32Array(count);
+		let cupPeak = 0;
+		for (let v = 0; v < count; v++) {
+			if (!cupRegion[v]) continue;
+			const i = v * 3;
+			cupField[v] = Math.hypot(unit[i], unit[i + 1], unit[i + 2]);
+			if (cupField[v] > cupPeak) cupPeak = cupField[v];
+		}
+		if (cupPeak > 1e-6) for (let v = 0; v < count; v++) cupField[v] /= cupPeak;
+		// El target nativo lista vértices de todo el cuerpo (con delta nulo
+		// fuera de la mama), así que la región útil se recorta al campo real.
+		const cupCore = new Uint8Array(count);
+		let apex = -1;
+		for (let v = 0; v < count; v++) {
+			if (cupField[v] <= 0.05) continue;
+			cupCore[v] = 1;
+			if (apex < 0 || cupField[v] > cupField[apex]) apex = v;
+		}
+		const apexY = apex >= 0 ? rest[apex * 3 + 1] : 0;
+		// Distancia geodésica de cada vértice a la copa nativa. El peso de
+		// crecimiento no se corta en la raíz de la mama: se apaga fuera de la
+		// copa con una caída direccional. Ancha hacia el hombro (el pecho nace
+		// del tórax en pendiente, sin repisa) y corta hacia abajo y hacia el
+		// centro (pliegue submamario y surco de la clemencia).
+		const dist = new Float32Array(count).fill(1e9);
+		const heap = [];
+		const heapPush = (d, v) => {
+			heap.push([d, v]);
+			let i = heap.length - 1;
+			while (i > 0) {
+				const p = (i - 1) >> 1;
+				if (heap[p][0] <= heap[i][0]) break;
+				const t = heap[p]; heap[p] = heap[i]; heap[i] = t; i = p;
+			}
+		};
+		const heapPop = () => {
+			const top = heap[0];
+			const last = heap.pop();
+			if (heap.length) {
+				heap[0] = last;
+				let i = 0;
+				for (;;) {
+					const l = 2 * i + 1, r = l + 1;
+					let m = i;
+					if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
+					if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
+					if (m === i) break;
+					const t = heap[m]; heap[m] = heap[i]; heap[i] = t; i = m;
+				}
+			}
+			return top;
+		};
+		for (let v = 0; v < count; v++) {
+			if (!cupCore[v]) continue;
+			dist[v] = 0;
+			heapPush(0, v);
+		}
+		while (heap.length) {
+			const [d, u] = heapPop();
+			if (d > dist[u] + 1e-6) continue;
+			const ux = rest[u * 3], uy = rest[u * 3 + 1], uz = rest[u * 3 + 2];
+			for (const n of neighbors[u]) {
+				const dx = rest[n * 3] - ux, dy = rest[n * 3 + 1] - uy, dz = rest[n * 3 + 2] - uz;
+				const nd = d + Math.hypot(dx, dy, dz);
+				if (nd < dist[n] - 1e-6) {
+					dist[n] = nd;
+					heapPush(nd, n);
+				}
+			}
+		}
+		// El target nativo deja un reborde duro en el borde de la copa (se ve
+		// como una arista entre la mama y el pecho). Antes de crecer se relaja
+		// el tórax alrededor de la copa: convierte ese reborde en una pendiente
+		// continua, como en las referencias. La fuerza sigue al tamaño para que
+		// no haya saltos al mover el slider (con la copa nativa no se toca).
+		const chestRelax = Math.min(1, cupExtra * 4);
+		if (chestRelax > 0.001) {
+			const relaxMask = new Float32Array(count);
+			for (let v = 0; v < count; v++) {
+				relaxMask[v] = Math.max(0, Math.min(1, (1.5 - dist[v]) / 0.8));
+			}
+			const smoothed = new Float32Array(rest);
+			for (let pass = 0; pass < 8; pass++) {
+				const copy = new Float32Array(smoothed);
+				for (let v = 0; v < count; v++) {
+					const m = 0.20 * chestRelax * relaxMask[v];
+					if (m <= 1e-4) continue;
+					const ns = neighbors[v];
+					if (!ns.length) continue;
+					const inv = 1 / ns.length;
+					let sx = 0, sy = 0, sz = 0;
+					for (const n of ns) {
+						sx += copy[n * 3];
+						sy += copy[n * 3 + 1];
+						sz += copy[n * 3 + 2];
+					}
+					smoothed[v * 3] = copy[v * 3] * (1 - m) + sx * inv * m;
+					smoothed[v * 3 + 1] = copy[v * 3 + 1] * (1 - m) + sy * inv * m;
+					smoothed[v * 3 + 2] = copy[v * 3 + 2] * (1 - m) + sz * inv * m;
+				}
+			}
+			for (let v = 0; v < count; v++) {
+				const i = v * 3;
+				const dx = smoothed[i] - rest[i];
+				const dy = smoothed[i + 1] - rest[i + 1];
+				const dz = smoothed[i + 2] - rest[i + 2];
+				if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) < 1e-6) continue;
+				rest[i] += dx;
+				rest[i + 1] += dy;
+				rest[i + 2] += dz;
+				verts[i] += dx;
+				verts[i + 1] += dy;
+				verts[i + 2] += dz;
+			}
+		}
+		const weight = new Float32Array(count);
+		for (let v = 0; v < count; v++) {
+			const i = v * 3;
+			const x = Math.abs(rest[i]), y = rest[i + 1];
+			let L = 0.55;
+			if (y > apexY + 0.30) L = 0.62;
+			else if (y < apexY - 0.30) L = 0.30;
+			if (x < 0.40) L = Math.min(L, 0.25);
+			const d = dist[v];
+			let w = d <= 0 ? 1 : Math.exp(-(d * d) / (L * L));
+			w *= smoothstep((x - 0.03) / 0.10);
+			weight[v] = w;
+		}
+		const weightRegion = new Uint8Array(count);
+		for (let v = 0; v < count; v++) if (weight[v] > 1e-4) weightRegion[v] = 1;
+		// Normales reales de la malla en la copa: el empuje va a lo largo de
+		// ellas, así la mama crece hacia fuera y arriba en redondo.
+		const normals = meshVertexNormals(verts, staticData.indices, count);
+		// Suaviza las normales antes de empujar. En el pezón la malla es un
+		// abanico de vértices casi coincidentes con normales muy distintas;
+		// empujar cada uno por la suya los separa y abre un bulto/pliegue.
+		// Con la normal suavizada el abanico se traslada entero.
+		for (let pass = 0; pass < 4; pass++) {
+			const copy = new Float32Array(normals);
+			for (let v = 0; v < count; v++) {
+				if (!weightRegion[v]) continue;
+				const ns = neighbors[v];
+				if (!ns.length) continue;
+				let sx = 0, sy = 0, sz = 0;
+				for (const n of ns) {
+					sx += copy[n * 3];
+					sy += copy[n * 3 + 1];
+					sz += copy[n * 3 + 2];
+				}
+				const inv = 1 / ns.length;
+				const nx = copy[v * 3] * 0.4 + sx * inv * 0.6;
+				const ny = copy[v * 3 + 1] * 0.4 + sy * inv * 0.6;
+				const nz = copy[v * 3 + 2] * 0.4 + sz * inv * 0.6;
+				const len = Math.hypot(nx, ny, nz) || 1;
+				normals[v * 3] = nx / len;
+				normals[v * 3 + 1] = ny / len;
+				normals[v * 3 + 2] = nz / len;
+			}
+		}
+		// Empuje de crecimiento a lo largo de las normales suavizadas. El 0.405
+		// compensa lo que la relajación del tórax encoge, para conservar el
+		// tamaño aprobado (busto 5 → el pezón queda a z ≈ 3.44).
+		const amp = 0.405 * cupExtra;
+		const disp = new Float32Array(count * 3);
+		for (let v = 0; v < count; v++) {
+			const w = weight[v];
+			if (w <= 1e-5) continue;
+			const i = v * 3;
+			const push = amp * w;
+			// El empuje crece menos hacia arriba y más hacia delante: así la
+			// mama avanza en redondo y el polo superior no monta un labio sobre
+			// el pecho.
+			let dx = normals[i] * push;
+			let dy = normals[i + 1] * push * 0.80;
+			let dz = normals[i + 2] * push * 1.12;
+			if (roundness > 0) {
+				// Vuelo extra hacia delante lejos del pezón: rellena el polo
+				// superior y la base para que el perfil lateral sea circular.
+				const dyA = Math.abs(rest[i + 1] - apexY);
+				dz += 0.42 * roundness * w * Math.min(1.4, dyA);
+			}
+			disp[i] = dx;
+			disp[i + 1] = dy;
+			disp[i + 2] = dz;
+		}
+		// Relajación del desplazamiento (no del vértice): quita el escalón del
+		// borde sin encoger la mama.
+		for (let pass = 0; pass < 2; pass++) {
+			const copy = new Float32Array(disp);
+			for (let v = 0; v < count; v++) {
+				if (weight[v] <= 1e-5) continue;
+				const ns = neighbors[v];
+				if (!ns.length) continue;
+				let sx = 0, sy = 0, sz = 0;
+				for (const n of ns) {
+					sx += copy[n * 3];
+					sy += copy[n * 3 + 1];
+					sz += copy[n * 3 + 2];
+				}
+				const inv = 1 / ns.length;
+				disp[v * 3] = copy[v * 3] * 0.5 + sx * inv * 0.5;
+				disp[v * 3 + 1] = copy[v * 3 + 1] * 0.5 + sy * inv * 0.5;
+				disp[v * 3 + 2] = copy[v * 3 + 2] * 0.5 + sz * inv * 0.5;
+			}
+		}
+		// Firmeza: la mama se traslada arriba/abajo (y algo adelante/atrás)
+		// siguiendo el mismo peso que el crecimiento: 1 en el cuerpo de la copa
+		// (se mueve como un bloque, sin deformarse) y 0 en el borde, así la
+		// base se estira sobre el pecho en vez de cortarse. El recorrido hacia
+		// abajo es menor: ahí la copa empuja contra las costillas y un salto
+		// grande pliega la malla.
+		const firmShiftY = (firmDelta >= 0 ? 0.45 : 0.26) * firmDelta * firmScale;
+		const firmShiftZ = 0.12 * firmDelta * firmScale;
+		const firmActive = Math.abs(firmShiftY) > 1e-6 || Math.abs(firmShiftZ) > 1e-6;
+		const firmDisp = new Float32Array(count * 3);
+		if (firmActive) {
+			for (let v = 0; v < count; v++) {
+				const wf = weight[v];
+				if (wf <= 1e-5) continue;
+				const k = Math.pow(wf, 0.75);
+				firmDisp[v * 3 + 1] = firmShiftY * k;
+				firmDisp[v * 3 + 2] = firmShiftZ * k;
+			}
+		}
+		// La relajación final de la malla usa el mismo peso del pecho.
+		const deformMask = weight;
+		for (let v = 0; v < count; v++) {
+			if (deformMask[v] <= 1e-5) continue;
+			const i = v * 3;
+			verts[i] += disp[i] + firmDisp[i];
+			verts[i + 1] += disp[i + 1] + firmDisp[i + 1];
+			verts[i + 2] += disp[i + 2] + firmDisp[i + 2];
+		}
+		// Relajación de la malla en la unión con el pecho: redondea el escalón
+		// del polo superior sin tocar el resto del cuerpo.
+		for (let pass = 0; pass < 2; pass++) {
+			const copy = new Float32Array(verts);
+			for (let v = 0; v < count; v++) {
+				const w = deformMask[v];
+				if (w <= 0.02) continue;
+				const ns = neighbors[v];
+				if (!ns.length) continue;
+				const blend = 0.35 * Math.min(1, w);
+				const inv = 1 / ns.length;
+				for (let axis = 0; axis < 3; axis++) {
+					let sum = 0;
+					for (const n of ns) sum += copy[n * 3 + axis];
+					verts[v * 3 + axis] = copy[v * 3 + axis] * (1 - blend) + sum * inv * blend;
+				}
+			}
+		}
+		for (let v = 0; v < count; v++) {
+			if (deformMask[v] <= 1e-5) continue;
+			const i = v * 3;
+			// La cara medial no cruza la línea media: las dos mamas se separan
+			// en un surco fino en vez de fundirse en una sola masa.
+			if (verts[i] > 0 && verts[i] < 0.02) verts[i] = 0.02;
+			if (verts[i] < 0 && verts[i] > -0.02) verts[i] = -0.02;
 		}
 	}
 
@@ -513,7 +844,8 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	// ------------------------------------------------------------------
 	// Ensanchamiento lateral (X) de la pelvis y de la cara EXTERNA del
 	// muslo. La cara interior, la rodilla y la parte baja no se mueven; la
-	// transición hacia el muslo es progresiva y sin escalones.
+	// transición hacia el muslo es progresiva y sin escalones: la cadera cede
+	// su parte a lo largo del fémur al grosor del muslo (reparto 1 - thighBlend).
 	if (hipScale !== 0) {
 		const hipField = new Float32Array(count);
 		const hipMask = new Float32Array(count);
@@ -536,8 +868,9 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			const gate = smoothstep((Math.abs(rest[i]) - innerGate) / (outerGate - innerGate));
 			if (gate <= 0) continue;
 			outer[v] = gate;
-			const band = smoothstep((t - 0.40) / 0.05) * smoothstep((0.62 - t) / 0.06);
+			const band = smoothstep((t - 0.36) / 0.12) * smoothstep((0.62 - t) / 0.06);
 			let weight = pelvis * band;
+			let thighBlend = 0;
 			if (thigh > 0 && side) {
 				// Desvanecido a lo largo del muslo: fuerte arriba, cero en la
 				// rodilla (transición suave hacia el muslo).
@@ -549,8 +882,12 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				const along = ((rest[i] - bonePos[bi]) * ax + (rest[i + 1] - bonePos[bi + 1]) * ay +
 					(rest[i + 2] - bonePos[bi + 2]) * az) / (length * length);
 				const thighFade = smoothstep((0.55 - along) / 0.25);
-				weight += thigh * gate * thighFade * 0.45;
+				thighBlend = smoothstep((along - 0.10) / 0.20);
+				weight += thigh * gate * thighFade * 0.45 * band;
 			}
+			// Reparto con el grosor del muslo: en el cruce cada slider aporta
+			// su parte y la suma no se infla ni deja un bache.
+			weight *= 1 - thighBlend;
 			if (weight <= 0) continue;
 			hipMask[v] = Math.min(1, weight);
 			hipField[v] = rest[i] * hipMask[v];
@@ -598,36 +935,11 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			}
 		}
 	};
-	const maskThighLowerTarget = (arr) => {
-		for (let v = 0; v < count; v++) {
-			const i = v * 3, o = v * 4;
-			let side = null, thighWeight = 0;
-			for (let k = 0; k < 4; k++) {
-				const name = byName.get(skin[o + k]);
-				if (name === "thigh_l" || name === "thigh_r") {
-					side = name.endsWith("_l") ? "l" : "r";
-					thighWeight += weights[o + k];
-				}
-			}
-			if (!side || thighWeight < 0.3) continue;
-			const bi = names.indexOf("thigh_" + side) * 6;
-			const axisVector = [bonePos[bi + 3] - bonePos[bi], bonePos[bi + 4] - bonePos[bi + 1],
-				bonePos[bi + 5] - bonePos[bi + 2]];
-			const length = Math.hypot(...axisVector) || 1;
-			const along = ((rest[i] - bonePos[bi]) * axisVector[0] +
-				(rest[i + 1] - bonePos[bi + 1]) * axisVector[1] +
-				(rest[i + 2] - bonePos[bi + 2]) * axisVector[2]) / length;
-			if (along <= length * 0.5) continue;
-			arr[i] = 0; arr[i + 1] = 0; arr[i + 2] = 0;
-		}
-	};
-
 	const order = keys.filter((k) => targets[k]);
 	for (const k of order) {
 		if (k === "glutes" ||
 			k === "gluteWidth" || k === "gluteHeight" || k === "stomach" || k === "thigh") {
 			smoothTarget(targets[k]);
-			if (k === "thigh") maskThighLowerTarget(targets[k]);
 		}
 		const a = targets[k];
 		for (let j = 0; j < a.length; j++) verts[j] += a[j];

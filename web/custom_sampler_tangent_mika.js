@@ -117,6 +117,8 @@ const PRESETS = {
   "agahari (creativo exacto)": { start: 0.98, middle: 0.24, end: 0.002, pivot_1: 0.62, pivot_2: 0.50, slope_1: 0.07, slope_2: 0.10 },
   // Primera etapa intermedia para conservar mas obediencia al prompt.
   "agahari (creativo inter)": { start: 0.98, middle: 0.34, end: 0.002, pivot_1: 0.62, pivot_2: 0.50, slope_1: 0.14, slope_2: 0.10 },
+  // Curva personal del usuario, con end 0.002 para evitar el acabado plastico.
+  "Mi Fav": { start: 0.98, middle: 0.30, end: 0.002, pivot_1: 0.66, pivot_2: 0.42, slope_1: 0.15, slope_2: 0.12 },
 };
 
 function widgetNamed(node, name) {
