@@ -268,10 +268,13 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				const thighBlend = smoothstep((u - 0.10) / 0.20);
 				const g = alongGate * hipGuard * innerScale * thighBlend;
 				if (g > 0) {
+					// Solo lateral (X): el muslo engorda hacia los lados sin
+					// empujar el frente ni la parte de atrás, así el perfil
+					// lateral no cambia y la pierna no se deforma de costado.
 					delta("thigh", i,
 						(px - dx * along) * (fThigh - 1) * w * g,
-						(py - dy * along) * (fThigh - 1) * w * g * 0.25,
-						(pz - dz * along) * (fThigh - 1) * w * g);
+						0,
+						0);
 				}
 			}
 

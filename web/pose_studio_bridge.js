@@ -1571,7 +1571,7 @@ export async function openPoseStudio3D(node) {
 		["legLength", "Largo piernas", "", "Piernas y pies"],
 		["armThickness", "Grosor brazos", "", "Brazos"],
 		["thighLength", "Largo muslos", "Alarga el muslo y desplaza rodilla, pantorrilla y pie", "Piernas y pies"],
-		["thighThickness", "Grosor muslos", "Engorda el muslo a lo largo de todo su recorrido, incluido el trocánter y con un desvanecido largo hacia la rodilla (silueta cadera-muslo continua), sin mover la rodilla", "Piernas y pies"],
+		["thighThickness", "Grosor muslos", "Engorda el muslo hacia los lados a lo largo de todo su recorrido, incluido el trocánter y con un desvanecido largo hacia la rodilla (silueta cadera-muslo continua), sin mover la rodilla ni el perfil de costado", "Piernas y pies"],
 		["calfLength", "Largo pantorrillas", "Alarga la pantorrilla y desplaza tobillo y pie", "Piernas y pies"],
 		["calfThickness", "Grosor pantorrillas", "", "Piernas y pies"],
 		["handSize", "Tamaño manos", "Escala de ambas manos y dedos", "Manos"],
