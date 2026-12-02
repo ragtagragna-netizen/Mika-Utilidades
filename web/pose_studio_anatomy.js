@@ -154,7 +154,14 @@ export function applyAnatomy(anatomy = {}, base = {}) {
 	// el slider de altura no se ha tocado nunca).
 	const elder = Math.min(1, Math.max(0, ((a.age ?? 30) - 50) / 40));
 	a.height = clamp01(anatomy.height ?? a.height ?? 0.5) * (1 - elder * 0.55);
-	if (anatomy.bust !== undefined) a.breast_size = clamp01(anatomy.bust);
+	// El slider de pecho va de 0 a 5; el morph nativo `breast_size` de 0 a
+	// 1.5. Hasta 1.5 se usa tal cual (1 = copa nativa completa), para no
+	// cambiar los presets de cuerpo; de 1.5 a 5 el volumen extra lo añade
+	// buildCustomMorphs escalando el delta nativo, así la mama crece con la
+	// misma forma y el mismo pliegue que el nodo base.
+	if (anatomy.bust !== undefined) {
+		a.breast_size = Math.min(1.5, Math.max(0, Number(anatomy.bust) || 0));
+	}
 	if (anatomy.firmness !== undefined) a.firmness = clamp01(anatomy.firmness);
 	// Largo y grosor del pene son morfs nativos independientes; genitalSize
 	// sigue controlando el volumen de las piezas procedurales femeninas.

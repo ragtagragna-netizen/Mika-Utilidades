@@ -53,34 +53,6 @@ function meshNeighbors(pack, staticData, count) {
 	return neighbors;
 }
 
-// Normales por vértice de la malla actual: se usan para inflar el pecho a lo
-// largo de la superficie (no en un eje global) y que la copa crezca en redondo.
-function meshVertexNormals(vertices, indices, count) {
-	const normals = new Float32Array(count * 3);
-	for (let i = 0; i < indices.length; i += 3) {
-		const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3;
-		const abx = vertices[b] - vertices[a];
-		const aby = vertices[b + 1] - vertices[a + 1];
-		const abz = vertices[b + 2] - vertices[a + 2];
-		const acx = vertices[c] - vertices[a];
-		const acy = vertices[c + 1] - vertices[a + 1];
-		const acz = vertices[c + 2] - vertices[a + 2];
-		const nx = aby * acz - abz * acy;
-		const ny = abz * acx - abx * acz;
-		const nz = abx * acy - aby * acx;
-		normals[a] += nx; normals[a + 1] += ny; normals[a + 2] += nz;
-		normals[b] += nx; normals[b + 1] += ny; normals[b + 2] += nz;
-		normals[c] += nx; normals[c + 1] += ny; normals[c + 2] += nz;
-	}
-	for (let i = 0; i < normals.length; i += 3) {
-		const len = Math.hypot(normals[i], normals[i + 1], normals[i + 2]) || 1;
-		normals[i] /= len;
-		normals[i + 1] /= len;
-		normals[i + 2] /= len;
-	}
-	return normals;
-}
-
 // Mantiene los pivotes sobre la malla alargada: el siguiente tramo recibe el
 // desplazamiento completo del anterior, pero conserva su propia longitud.
 export function adjustLimbLengthBonePositions(bonePositions, boneNames, localDeform = {}) {
@@ -538,304 +510,493 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	// ------------------------------------------------------------------
 	// Pecho
 	// ------------------------------------------------------------------
-	// El pecho lo genera el morph pack nativo de MakeHuman con dos sliders:
-	//   - tamaño  → breast_size (targets nativos maxcup / mincup)
-	//   - firmeza → traslado rígido de la copa (ver más abajo)
-	// `solveMorph` ya aplica breast_size para 0..1 (la copa natural). Por
-	// encima de 1 el target nativo crece como una cuña con repisa horizontal,
-	// así que el volumen extra se infla desde la propia superficie de la mama:
-	// cada vértice se empuja a lo largo de su normal, con un peso que vale 1
-	// dentro de la copa y se apaga por fuera con una caída direccional (ancha
-	// hacia el hombro, corta hacia abajo y el centro). Así la mama crece como
-	// una esfera pegada al torso (contorno circular de frente y de perfil,
-	// como en las referencias) sin fundirse con la otra: el peso es por lado y
-	// la cara medial no cruza la línea media.
+	// El pecho lo genera el morph pack nativo de MakeHuman, igual que el nodo
+	// base del que sale este estudio: `breast_size` (0..1.5) elige los targets
+	// maxcup/mincup y `solveMorph` los aplica. Así la mama nace con el pliegue
+	// submamario, la pendiente del esternón y la forma de gota de un busto
+	// real. Un campo radial propio, como el que había antes, la convertía en
+	// una montaña: el volumen extra se sumaba sobre el pecho como un cono.
+	//
+	// Por encima de la talla nativa máxima el volumen se añade escalando el
+	// propio delta nativo de la copa, no con una forma nueva. Al ser el mismo
+	// delta, la mama crece conservando su silueta y su pliegue, y el abdomen,
+	// el flanco y la espalda no se mueven: fuera de la copa el delta es nulo.
 	const bustRaw = Math.max(0, Number(raw.bust ?? 0.5));
-	// Margen de crecimiento por encima del máximo nativo. La mitad del slider
-	// (2.5) debe quedar en una copa media y el máximo (5) en la copa enorme,
-	// así que el volumen extra crece al cuadrado y se concentra en la segunda
-	// mitad: 0 en 1, ~0.56 en 2.5 y 4 en 5.
-	const cupT = Math.max(0, Math.min(1, (bustRaw - 1) / 4));
-	const cupExtra = 4 * cupT * cupT;
-	// Redondez: 0 deja la mama algo en gota; 1 la redondea como una esfera
-	// (más vuelo en el polo superior y en la base). Es independiente del
-	// tamaño: se aplica también con la copa nativa.
-	const roundness = Math.max(0, Math.min(1, Number(raw.bustRound ?? 0)));
-	// Firmeza: traslado rígido de la copa (arriba/abajo). Se calcula antes del
-	// gate porque también tiene que activar el bloque con el pecho pequeño.
+	// Firmeza: traslado rígido de la copa (arriba/abajo), sin deformarla.
 	const firmRaw = Math.max(0, Math.min(1, Number(raw.firmness ?? params.firmness ?? 0.5)));
 	const firmDelta = (firmRaw - 0.5) * 2;
-	// Escala con el tamaño: no tiene sentido desplazar una copa diminuta.
-	const firmScale = Math.min(1, bustRaw);
-	if (cupExtra > 0.001 || roundness > 0.001 || Math.abs(firmDelta) * firmScale > 0.001) {
-		const cupFactors = calculateMorphFactors({ ...params, breast_size: 1 });
-		// Campo nativo unitario: mide cuánto pertenece cada vértice a la copa
-		// (0 en la raíz y el pliegue, 1 en el pezón).
-		const unit = new Float32Array(count * 3);
+	const firmScale = Math.min(1, bustRaw / 1.5);
+	// Redondez: 0 deja la copa nativa; 1 rellena el perfil hasta una bola,
+	// como en el dibujo de referencia. El tamaño lo fija `bust`.
+	const roundness = Math.max(0, Math.min(1, Number(raw.bustRound ?? 0)));
+	if (bustRaw > 0.001 || roundness > 0.001 || Math.abs(firmDelta) * firmScale > 0.001) {
+		// Delta nativo de la copa con la talla actual: es exactamente el que
+		// solveMorph ya aplicó (firmeza neutra), y sirve a la vez de peso para
+		// la firmeza (0 en la raíz y el pliegue, 1 en el pezón).
+		const cupFactors = calculateMorphFactors({ ...params, firmness: 0.5 });
+		const cupDelta = new Float32Array(count * 3);
 		const cupRegion = new Uint8Array(count);
 		for (const target of pack.targets) {
 			if (!target.factorValues.includes("maxcup")) continue;
-			accumulateNativeTarget(unit, target, cupFactors, 1);
+			accumulateNativeTarget(cupDelta, target, cupFactors, 1);
 			for (let i = 0; i < target.count; i++) cupRegion[target.indices[i]] = 1;
 		}
 		const cupField = new Float32Array(count);
+		// Los vértices fantasma (fuera de las caras) no se dibujan, pero el
+		// target nativo los incluye. Se marcan los que sí forman malla para
+		// medir la punta del pecho y no la de un fantasma.
+		const usedVert = new Uint8Array(count);
+		for (let i = 0; i < staticData.indices.length; i++) usedVert[staticData.indices[i]] = 1;
 		let cupPeak = 0;
 		for (let v = 0; v < count; v++) {
 			if (!cupRegion[v]) continue;
 			const i = v * 3;
-			cupField[v] = Math.hypot(unit[i], unit[i + 1], unit[i + 2]);
+			cupField[v] = Math.hypot(cupDelta[i], cupDelta[i + 1], cupDelta[i + 2]);
 			if (cupField[v] > cupPeak) cupPeak = cupField[v];
 		}
 		if (cupPeak > 1e-6) for (let v = 0; v < count; v++) cupField[v] /= cupPeak;
-		// El target nativo lista vértices de todo el cuerpo (con delta nulo
-		// fuera de la mama), así que la región útil se recorta al campo real.
-		const cupCore = new Uint8Array(count);
-		let apex = -1;
+		// Centro y tamaño de la copa nativa, para que la firmeza se mida en
+		// proporción al cuerpo y no en unidades absolutas.
+		let cupWeight = 0, cupX = 0, cupY = 0, cupXX = 0, cupYY = 0;
 		for (let v = 0; v < count; v++) {
-			if (cupField[v] <= 0.05) continue;
-			cupCore[v] = 1;
-			if (apex < 0 || cupField[v] > cupField[apex]) apex = v;
+			const w = cupField[v];
+			if (w < 0.05) continue;
+			const i = v * 3;
+			const x = Math.abs(verts[i]), y = verts[i + 1];
+			cupWeight += w;
+			cupX += w * x; cupY += w * y;
+			cupXX += w * x * x; cupYY += w * y * y;
 		}
-		const apexY = apex >= 0 ? rest[apex * 3 + 1] : 0;
-		// Distancia geodésica de cada vértice a la copa nativa. El peso de
-		// crecimiento no se corta en la raíz de la mama: se apaga fuera de la
-		// copa con una caída direccional. Ancha hacia el hombro (el pecho nace
-		// del tórax en pendiente, sin repisa) y corta hacia abajo y hacia el
-		// centro (pliegue submamario y surco de la clemencia).
-		const dist = new Float32Array(count).fill(1e9);
-		const heap = [];
-		const heapPush = (d, v) => {
-			heap.push([d, v]);
-			let i = heap.length - 1;
-			while (i > 0) {
-				const p = (i - 1) >> 1;
-				if (heap[p][0] <= heap[i][0]) break;
-				const t = heap[p]; heap[p] = heap[i]; heap[i] = t; i = p;
-			}
-		};
-		const heapPop = () => {
-			const top = heap[0];
-			const last = heap.pop();
-			if (heap.length) {
-				heap[0] = last;
-				let i = 0;
-				for (;;) {
-					const l = 2 * i + 1, r = l + 1;
-					let m = i;
-					if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
-					if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
-					if (m === i) break;
-					const t = heap[m]; heap[m] = heap[i]; heap[i] = t; i = m;
-				}
-			}
-			return top;
-		};
-		for (let v = 0; v < count; v++) {
-			if (!cupCore[v]) continue;
-			dist[v] = 0;
-			heapPush(0, v);
-		}
-		while (heap.length) {
-			const [d, u] = heapPop();
-			if (d > dist[u] + 1e-6) continue;
-			const ux = rest[u * 3], uy = rest[u * 3 + 1], uz = rest[u * 3 + 2];
-			for (const n of neighbors[u]) {
-				const dx = rest[n * 3] - ux, dy = rest[n * 3 + 1] - uy, dz = rest[n * 3 + 2] - uz;
-				const nd = d + Math.hypot(dx, dy, dz);
-				if (nd < dist[n] - 1e-6) {
-					dist[n] = nd;
-					heapPush(nd, n);
-				}
-			}
-		}
-		// El target nativo deja un reborde duro en el borde de la copa (se ve
-		// como una arista entre la mama y el pecho). Antes de crecer se relaja
-		// el tórax alrededor de la copa: convierte ese reborde en una pendiente
-		// continua, como en las referencias. La fuerza sigue al tamaño para que
-		// no haya saltos al mover el slider (con la copa nativa no se toca).
-		const chestRelax = Math.min(1, cupExtra * 4);
-		if (chestRelax > 0.001) {
-			const relaxMask = new Float32Array(count);
+		const cupCX = cupWeight > 0 ? cupX / cupWeight : 0.92;
+		const cupCY = cupWeight > 0 ? cupY / cupWeight : 2.34;
+		const cupSX = cupWeight > 0 ? Math.sqrt(Math.max(1e-6, cupXX / cupWeight - cupCX * cupCX)) : 0.34;
+		const cupSY = cupWeight > 0 ? Math.sqrt(Math.max(1e-6, cupYY / cupWeight - cupCY * cupCY)) : 0.34;
+		const S = Math.max(0.2, (cupSX + cupSY) / 0.676);
+		// Estiramiento hacia delante por encima de la talla nativa. La copa
+		// nativa está completa en bust 1.5 (donde el factor maxcup llega a su
+		// tope) y a partir de ahí el volumen extra crece de forma lineal hasta
+		// bust 5: el slider responde en todo su recorrido y al final la mama
+		// se lleva muy por delante del tórax, como en el dibujo.
+		const cupT = Math.max(0, Math.min(1, (bustRaw - 1.5) / 3.5));
+		const extraZ = 2.0 * cupT;
+		const kz = 1 + extraZ;
+		if (kz > 1.0001) {
 			for (let v = 0; v < count; v++) {
-				relaxMask[v] = Math.max(0, Math.min(1, (1.5 - dist[v]) / 0.8));
+				if (cupField[v] <= 1e-5) continue;
+				const i = v * 3;
+				verts[i + 2] += (kz - 1) * cupDelta[i + 2];
 			}
-			const smoothed = new Float32Array(rest);
-			for (let pass = 0; pass < 8; pass++) {
-				const copy = new Float32Array(smoothed);
+		}
+		// ------------------------------------------------------------------
+		// Crecimiento en todas direcciones (segunda mitad del slider)
+		// ------------------------------------------------------------------
+		// Hasta bust 2.5 el volumen extra va hacia delante, como la copa
+		// nativa. De 2.5 a 5 el crecimiento se reparte también en ancho y en
+		// alto: la mama se expande como una esfera, no solo hacia delante. El
+		// pico frontal no cambia, porque el estirón de arriba ya fija la talla
+		// aprobada a bust 5.
+		const overAll = Math.max(0, Math.min(1, (bustRaw - 2.5) / 2.5));
+		const allDir = overAll * overAll * (3 - 2 * overAll);
+		if (allDir > 1e-5) {
+			const kSide = 0.55 * allDir;
+			const kUp = 0.34 * allDir;
+			const kDown = 0.14 * allDir;
+			for (let v = 0; v < count; v++) {
+				if (cupField[v] <= 1e-5) continue;
+				const i = v * 3;
+				// En el borde de la copa el campo es pequeño: se apaga el
+				// crecimiento para no arrastrar el flanco ni la clavícula.
+				const w = smoothstep(cupField[v] / 0.15);
+				if (w <= 1e-5) continue;
+				// Ancho: solo hacia fuera, para no cerrar el surco.
+				const ax = Math.abs(verts[i]);
+				const out = smoothstep((ax - (cupCX - 0.25 * S)) / (0.35 * S));
+				if (out > 1e-5) {
+					const grow = kSide * w * out * Math.max(0, ax - cupCX);
+					verts[i] += Math.sign(verts[i]) * grow;
+				}
+				// Alto: crece sobre todo hacia arriba; hacia abajo solo un
+				// poco, para no bajar el pliegue hacia el ombligo.
+				const dy = verts[i + 1] - cupCY;
+				verts[i + 1] += (dy >= 0 ? kUp : kDown) * w * dy;
+			}
+		}
+		// ------------------------------------------------------------------
+		// Redondez: perfil de bola
+		// ------------------------------------------------------------------
+		// La copa nativa es una gota: el punto más adelantado queda bajo y la
+		// parte alta se repliega. La redondez rellena la parte alta hasta una
+		// elipse centrada en la mitad de la mama y recoge un poco la parte
+		// baja, así el frente pasa al centro y la silueta se vuelve un
+		// círculo. El relleno se apaga hacia el esternón y la axila (cúpula
+		// a lo ancho), de modo que el pliegue y el voladizo se conservan y el
+		// frente queda redondo también de frente y en tres cuartos.
+		const applyRoundness = () => {
+			if (roundness <= 1e-5) return;
+			// Pared del pecho sin la mama, por vértice.
+			let wallSum = 0, wallN = 0;
+			for (let v = 0; v < count; v++) {
+				if (!usedVert[v] || cupField[v] < 0.25) continue;
+				wallSum += rest[v * 3 + 2] - cupDelta[v * 3 + 2];
+				wallN++;
+			}
+			const wallZ = wallN > 0 ? wallSum / wallN : 1.05 * S;
+			// Solo se rellena la cara frontal del pecho. En el costado y la
+			// axila la "pared" queda mucho más atrás y el relleno las empujaría
+			// hacia delante como un bulto pegado al pecho.
+			const fgCut = 0.55;
+			const fgWid = 0.30;
+			const wallAt = (v) => rest[v * 3 + 2] - cupDelta[v * 3 + 2];
+			const frontW = (v) => smoothstep((wallAt(v) - (wallZ - fgCut * S)) / (fgWid * S));
+			let zPeak = 0;
+			for (let v = 0; v < count; v++) {
+				if (!usedVert[v] || cupField[v] <= 0.25) continue;
+				if (frontW(v) < 0.5) continue;
+				// Solo la franja central de la mama fija la punta: el borde
+				// exterior (axila) tiene valores altos pero no es el pecho.
+				if (Math.abs(Math.abs(verts[v * 3]) - cupCX) > 0.40 * S) continue;
+				if (verts[v * 3 + 2] > zPeak) zPeak = verts[v * 3 + 2];
+			}
+			const D = Math.max(0.15 * S, zPeak - wallZ);
+			// Extensión vertical de la mama visible. Se mide con un umbral de
+			// campo bajo para incluir el borde alto, que es donde la mama se
+			// reúne con el pecho: si se corta ahí, la mitad superior no se
+			// rellena y la silueta sigue en gota.
+			// El alto de la bola es el de la copa nativa: su borde inferior es
+			// el pliegue submamario y el superior, la unión con el pecho. Se
+			// mide con el campo de la copa y no con "lo que sobresale", porque
+			// el abdomen también sobresale y alargaba la elipse hacia abajo:
+			// el relleno acababa empujando la barriga y no la mama.
+			let yBot = 1e9, yTop = -1e9, axLo = 1e9, axHi = -1e9;
+			for (let v = 0; v < count; v++) {
+				if (!usedVert[v] || cupField[v] < 0.04) continue;
+				if (frontW(v) < 0.5) continue;
+				const i = v * 3;
+				const d = verts[i + 2] - (rest[i + 2] - cupDelta[i + 2]);
+				if (d > 0.08 * D) {
+					if (verts[i + 1] < yBot) yBot = verts[i + 1];
+					if (verts[i + 1] > yTop) yTop = verts[i + 1];
+					const axv = Math.abs(verts[i]);
+					if (axv < axLo) axLo = axv;
+					if (axv > axHi) axHi = axv;
+				}
+			}
+			if (!(yTop > yBot + 0.1 * S)) { yBot = cupCY - 0.8 * S; yTop = cupCY + 0.8 * S; }
+			if (!(axHi > axLo + 0.2 * S)) { axLo = cupCX - 0.62 * S; axHi = cupCX + 0.42 * S; }
+			// La bola se ancla en el pliegue (abajo) y crece hacia arriba: el
+			// alto sale de la profundidad, no de la copa nativa, para que el
+			// perfil sea un círculo y no una gota achatada.
+			const hspan = 1.35 - 0.20 * allDir;
+			const pexp = 0.5;
+			const span = Math.max(0.2 * S, D * hspan);
+			const yC = yBot + 0.5 * span;
+			const halfH = 0.5 * span;
+			// El relleno se calcula como un campo de desplazamiento y se difunde
+			// antes de aplicarlo. Sin esto, en el borde alto de la copa el
+			// desplazamiento caía de golpe a cero y el pecho terminaba en un
+			// escalón recto; difundido, la mama se une al pecho en pendiente.
+			const rArea = new Uint8Array(count);
+			for (let v = 0; v < count; v++) rArea[v] = cupField[v] > 0.004 ? 1 : 0;
+			const rRings = 10;
+			for (let ring = 0; ring < rRings; ring++) {
+				const copy = new Uint8Array(rArea);
 				for (let v = 0; v < count; v++) {
-					const m = 0.20 * chestRelax * relaxMask[v];
-					if (m <= 1e-4) continue;
+					if (copy[v]) continue;
+					const ns = neighbors[v];
+					for (let k = 0; k < ns.length; k++) {
+						if (copy[ns[k]]) { rArea[v] = 1; break; }
+					}
+				}
+			}
+			const rDisp = new Float32Array(count * 3);
+			// Máscara suave de la copa: la región nativa termina en un borde
+			// duro y el relleno cortaba ahí en ángulo. Difundida, el relleno se
+			// apaga en pendiente dentro de la propia mama.
+			const cupMask = new Float32Array(count);
+			for (let v = 0; v < count; v++) cupMask[v] = cupField[v] > 0.01 ? 1 : 0;
+			const mPass = 40;
+			for (let pass = 0; pass < mPass; pass++) {
+				const copy = new Float32Array(cupMask);
+				for (let v = 0; v < count; v++) {
+					if (!rArea[v]) continue;
 					const ns = neighbors[v];
 					if (!ns.length) continue;
 					const inv = 1 / ns.length;
-					let sx = 0, sy = 0, sz = 0;
-					for (const n of ns) {
-						sx += copy[n * 3];
-						sy += copy[n * 3 + 1];
-						sz += copy[n * 3 + 2];
-					}
-					smoothed[v * 3] = copy[v * 3] * (1 - m) + sx * inv * m;
-					smoothed[v * 3 + 1] = copy[v * 3 + 1] * (1 - m) + sy * inv * m;
-					smoothed[v * 3 + 2] = copy[v * 3 + 2] * (1 - m) + sz * inv * m;
+					let sum = 0;
+					for (let k = 0; k < ns.length; k++) sum += copy[ns[k]];
+					cupMask[v] = copy[v] * 0.5 + sum * inv * 0.5;
 				}
 			}
+			// Normales de la malla (ponderadas por área). El relleno debe
+			// empujar solo la cara que mira al frente: el socavón bajo la mama
+			// está a la misma altura pero detrás y mirando hacia abajo, y si
+			// también se empuja, el voladizo se convierte en una pared y el
+			// pliegue se parte en dos (150° de diedro).
+			const tri = staticData.indices;
+			const vn = new Float32Array(count * 3);
+			for (let t = 0; t < tri.length; t += 3) {
+				const a = tri[t] * 3, b = tri[t + 1] * 3, c = tri[t + 2] * 3;
+				const abx = verts[b] - verts[a], aby = verts[b + 1] - verts[a + 1], abz = verts[b + 2] - verts[a + 2];
+				const acx = verts[c] - verts[a], acy = verts[c + 1] - verts[a + 1], acz = verts[c + 2] - verts[a + 2];
+				const nx = aby * acz - abz * acy;
+				const ny = abz * acx - abx * acz;
+				const nzc = abx * acy - aby * acx;
+				vn[a] += nx; vn[a + 1] += ny; vn[a + 2] += nzc;
+				vn[b] += nx; vn[b + 1] += ny; vn[b + 2] += nzc;
+				vn[c] += nx; vn[c + 1] += ny; vn[c + 2] += nzc;
+			}
+			// Las normales se suavizan sobre la malla antes de usarlas: en el
+			// pliegue la normal salta de "frontal" a "socavón" entre dos
+			// vértices y el peso caía de 1 a 0 en una arista. Suavizada, la
+			// transición ocupa varias aristas y el triángulo no se voltea.
 			for (let v = 0; v < count; v++) {
 				const i = v * 3;
-				const dx = smoothed[i] - rest[i];
-				const dy = smoothed[i + 1] - rest[i + 1];
-				const dz = smoothed[i + 2] - rest[i + 2];
-				if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) < 1e-6) continue;
-				rest[i] += dx;
-				rest[i + 1] += dy;
-				rest[i + 2] += dz;
-				verts[i] += dx;
-				verts[i + 1] += dy;
-				verts[i + 2] += dz;
+				const l = Math.hypot(vn[i], vn[i + 1], vn[i + 2]);
+				if (l > 1e-12) { vn[i] /= l; vn[i + 1] /= l; vn[i + 2] /= l; }
 			}
-		}
-		const weight = new Float32Array(count);
-		for (let v = 0; v < count; v++) {
-			const i = v * 3;
-			const x = Math.abs(rest[i]), y = rest[i + 1];
-			let L = 0.55;
-			if (y > apexY + 0.30) L = 0.62;
-			else if (y < apexY - 0.30) L = 0.30;
-			if (x < 0.40) L = Math.min(L, 0.25);
-			const d = dist[v];
-			let w = d <= 0 ? 1 : Math.exp(-(d * d) / (L * L));
-			w *= smoothstep((x - 0.03) / 0.10);
-			weight[v] = w;
-		}
-		const weightRegion = new Uint8Array(count);
-		for (let v = 0; v < count; v++) if (weight[v] > 1e-4) weightRegion[v] = 1;
-		// Normales reales de la malla en la copa: el empuje va a lo largo de
-		// ellas, así la mama crece hacia fuera y arriba en redondo.
-		const normals = meshVertexNormals(verts, staticData.indices, count);
-		// Suaviza las normales antes de empujar. En el pezón la malla es un
-		// abanico de vértices casi coincidentes con normales muy distintas;
-		// empujar cada uno por la suya los separa y abre un bulto/pliegue.
-		// Con la normal suavizada el abanico se traslada entero.
-		for (let pass = 0; pass < 4; pass++) {
-			const copy = new Float32Array(normals);
-			for (let v = 0; v < count; v++) {
-				if (!weightRegion[v]) continue;
-				const ns = neighbors[v];
-				if (!ns.length) continue;
-				let sx = 0, sy = 0, sz = 0;
-				for (const n of ns) {
-					sx += copy[n * 3];
-					sy += copy[n * 3 + 1];
-					sz += copy[n * 3 + 2];
+			const nPass = 40;
+			for (let pass = 0; pass < nPass; pass++) {
+				const copy = new Float32Array(vn);
+				for (let v = 0; v < count; v++) {
+					if (!rArea[v]) continue;
+					const ns = neighbors[v];
+					if (!ns.length) continue;
+					const inv = 1 / ns.length;
+					for (let a = 0; a < 3; a++) {
+						let sum = 0;
+						for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + a];
+						vn[v * 3 + a] = copy[v * 3 + a] * 0.5 + sum * inv * 0.5;
+					}
 				}
-				const inv = 1 / ns.length;
-				const nx = copy[v * 3] * 0.4 + sx * inv * 0.6;
-				const ny = copy[v * 3 + 1] * 0.4 + sy * inv * 0.6;
-				const nz = copy[v * 3 + 2] * 0.4 + sz * inv * 0.6;
-				const len = Math.hypot(nx, ny, nz) || 1;
-				normals[v * 3] = nx / len;
-				normals[v * 3 + 1] = ny / len;
-				normals[v * 3 + 2] = nz / len;
 			}
-		}
-		// Empuje de crecimiento a lo largo de las normales suavizadas. El 0.405
-		// compensa lo que la relajación del tórax encoge, para conservar el
-		// tamaño aprobado (busto 5 → el pezón queda a z ≈ 3.44).
-		const amp = 0.405 * cupExtra;
-		const disp = new Float32Array(count * 3);
-		for (let v = 0; v < count; v++) {
-			const w = weight[v];
-			if (w <= 1e-5) continue;
-			const i = v * 3;
-			const push = amp * w;
-			// El empuje crece menos hacia arriba y más hacia delante: así la
-			// mama avanza en redondo y el polo superior no monta un labio sobre
-			// el pecho.
-			let dx = normals[i] * push;
-			let dy = normals[i + 1] * push * 0.80;
-			let dz = normals[i + 2] * push * 1.12;
-			if (roundness > 0) {
-				// Vuelo extra hacia delante lejos del pezón: rellena el polo
-				// superior y la base para que el perfil lateral sea circular.
-				const dyA = Math.abs(rest[i + 1] - apexY);
-				dz += 0.42 * roundness * w * Math.min(1.4, dyA);
-			}
-			disp[i] = dx;
-			disp[i + 1] = dy;
-			disp[i + 2] = dz;
-		}
-		// Relajación del desplazamiento (no del vértice): quita el escalón del
-		// borde sin encoger la mama.
-		for (let pass = 0; pass < 2; pass++) {
-			const copy = new Float32Array(disp);
+			const rlo = 0.55;
+			// Máximo de z por celda (x,y): la cara frontal de la mama es la que
+			// está en el máximo local de su celda. El socavón queda a la misma
+			// altura pero 1.5 unidades detrás y así se distingue sin depender
+			// de la normal, que en la pared interior apunta hacia delante.
+			const cell = 0.10 * S;
+			const gx0 = -3 * S, gy0 = -0.5, gx1 = 3 * S, gy1 = 5 * S;
+			const gw = Math.ceil((gx1 - gx0) / cell), gh = Math.ceil((gy1 - gy0) / cell);
+			const gmax = new Float32Array(gw * gh).fill(-1e9);
 			for (let v = 0; v < count; v++) {
-				if (weight[v] <= 1e-5) continue;
-				const ns = neighbors[v];
-				if (!ns.length) continue;
-				let sx = 0, sy = 0, sz = 0;
-				for (const n of ns) {
-					sx += copy[n * 3];
-					sy += copy[n * 3 + 1];
-					sz += copy[n * 3 + 2];
+				if (!usedVert[v] || cupField[v] <= 0.004) continue;
+				const gi = Math.min(gw - 1, Math.max(0, Math.floor((Math.abs(verts[v * 3]) - gx0) / cell)));
+				const gj = Math.min(gh - 1, Math.max(0, Math.floor((verts[v * 3 + 1] - gy0) / cell)));
+				const k = gi * gh + gj;
+				if (verts[v * 3 + 2] > gmax[k]) gmax[k] = verts[v * 3 + 2];
+			}
+			// Relleno iterativo: cada ciclo empuja hacia la elipse, difunde el
+			// desplazamiento para repartirlo y lo aplica. Una sola pasada
+			// difundida se queda corta en la punta (promedia con vecinos que
+			// aún no han subido); repetir el empuje recupera ese hueco sin
+			// perder la suavidad.
+			const wField = new Float32Array(count);
+			const pushField = new Float32Array(count);
+			const wPass = 20;
+			const rPass = 9;
+			const cycles = 3;
+			const softK = 0.02 * S;
+			for (let cycle = 0; cycle < cycles; cycle++) {
+				wField.fill(0);
+				pushField.fill(0);
+				for (let v = 0; v < count; v++) {
+					if (!rArea[v]) continue;
+					const i = v * 3;
+					const nl = Math.hypot(vn[i], vn[i + 1], vn[i + 2]);
+					const nz = nl > 1e-12 ? vn[i + 2] / nl : 0;
+					// La normal solo limita el relleno (empuje hacia delante). El
+					// recogido de la mitad baja sí debe alcanzar el socavón: es el
+					// que sube el polo inferior y forma la bola.
+					const gi = Math.min(gw - 1, Math.max(0, Math.floor((Math.abs(verts[i]) - gx0) / cell)));
+					const gj = Math.min(gh - 1, Math.max(0, Math.floor((verts[i + 1] - gy0) / cell)));
+					const localMax = gmax[gi * gh + gj];
+					const wFace = smoothstep((verts[i + 2] - (localMax - 0.30 * D)) / (0.30 * D));
+					const wN = smoothstep((nz - 0.05) / 0.30) * wFace;
+					const wall = rest[i + 2] - cupDelta[i + 2];
+					const d = verts[i + 2] - wall;
+					// En el borde alto de la copa la superficie queda por detrás
+					// de la referencia de pared; antes se saltaba y la mitad
+					// superior solo recibía el relleno difundido (quedaba en
+					// pendiente). Se permite rellenar también ahí para que la
+					// bola suba hasta la axila como en el dibujo.
+					if (d <= -0.6 * S) continue;
+					const t = (verts[i + 1] - yC) / halfH;
+					if (t <= -1 || t >= 1) continue;
+					// El objetivo es una elipse en z absoluta: en la parte alta y
+					// baja es tangente al pecho, así que la mama se une a él sin
+					// escalón y el perfil se lee como una bola.
+					const Dv = Math.max(0.15 * S, D);
+					const dT = Dv * Math.pow(Math.max(0, 1 - t * t), pexp) - (wall - wallZ);
+					const push = dT - d;
+					const wEdge = smoothstep(cupMask[v] / 0.5);
+					// La redondez se reparte en una cúpula a lo ancho de la mama:
+					// llena el centro y se apaga hacia el esternón y la axila, así
+					// el frente queda redondo también de frente y en tres cuartos
+					// y no aparece un escalón en el borde interior.
+					const ax = Math.abs(verts[i]);
+					const u = Math.min(1, Math.max(0, (ax - axLo) / (axHi - axLo)));
+					// Meseta central con caída suave a los lados. Una potencia de
+					// `sin` se apaga con pendiente infinita en el borde y partía el
+					// pecho contra el esternón (pared vertical).
+					const wxr = 0.45;
+					const wX = smoothstep(u / wxr) * smoothstep((1 - u) / wxr);
+					// Cerca del borde superior de la bola el relleno se apaga en
+					// pendiente: así la mama se une al pecho sin un escalón.
+					const wyf = 0.18;
+					const wY = wyf > 1e-6 ? smoothstep((yC + halfH - verts[i + 1]) / (wyf * S)) : 1;
+					const wPush = wN * wEdge * wX * wY * frontW(v);
+					const wPull = wEdge * wX * frontW(v);
+					const w = push > 0 ? wPush : wPull;
+					if (w <= 1e-4) continue;
+					if (push > 1e-4 || (push < -1e-4 && t < 0)) {
+						// La mitad baja se recoge hacia la elipse: así el punto más
+						// adelantado sube al centro y el borde inferior se redondea.
+						pushField[v] = push * (t < 0 && push < 0 ? rlo : 1);
+						wField[v] = w;
+					}
 				}
-				const inv = 1 / ns.length;
-				disp[v * 3] = copy[v * 3] * 0.5 + sx * inv * 0.5;
-				disp[v * 3 + 1] = copy[v * 3 + 1] * 0.5 + sy * inv * 0.5;
-				disp[v * 3 + 2] = copy[v * 3 + 2] * 0.5 + sz * inv * 0.5;
+				for (let pass = 0; pass < wPass; pass++) {
+					const copy = new Float32Array(wField);
+					for (let v = 0; v < count; v++) {
+						if (!rArea[v]) continue;
+						const ns = neighbors[v];
+						if (!ns.length) continue;
+						const inv = 1 / ns.length;
+						let sum = 0;
+						for (let k = 0; k < ns.length; k++) sum += copy[ns[k]];
+						wField[v] = copy[v] * 0.5 + sum * inv * 0.5;
+					}
+				}
+				rDisp.fill(0);
+				for (let v = 0; v < count; v++) {
+					if (wField[v] > 1e-5) rDisp[v * 3 + 2] = pushField[v] * wField[v];
+				}
+				// Se difunde el desplazamiento: así el relleno se reparte en
+				// pendiente sobre el pecho y el borde alto no termina en un escalón.
+				for (let pass = 0; pass < rPass; pass++) {
+					const copy = new Float32Array(rDisp);
+					for (let v = 0; v < count; v++) {
+						if (!rArea[v]) continue;
+						const ns = neighbors[v];
+						if (!ns.length) continue;
+						const inv = 1 / ns.length;
+						let sum = 0;
+						for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + 2];
+						rDisp[v * 3 + 2] = copy[v * 3 + 2] * 0.5 + sum * inv * 0.5;
+					}
+				}
+				// La difusión reparte el relleno y puede pasar la punta aprobada.
+				// Se limita cada vértice al hueco que le queda hasta `zPeak` con
+				// un mínimo suave: el frente no supera la punta aprobada y el
+				// tope no deja un borde duro.
+				for (let v = 0; v < count; v++) {
+					const disp = rDisp[v * 3 + 2];
+					if (disp <= 1e-6) continue;
+					const room = zPeak - verts[v * 3 + 2];
+					if (disp > room - softK) {
+						const e1 = Math.exp(-room / softK);
+						const e2 = Math.exp(-disp / softK);
+						rDisp[v * 3 + 2] = -softK * Math.log(e1 + e2);
+					}
+				}
+				for (let v = 0; v < count; v++) {
+					if (!rArea[v] || rDisp[v * 3 + 2] === 0) continue;
+					verts[v * 3 + 2] += rDisp[v * 3 + 2] * roundness;
+				}
 			}
-		}
-		// Firmeza: la mama se traslada arriba/abajo (y algo adelante/atrás)
-		// siguiendo el mismo peso que el crecimiento: 1 en el cuerpo de la copa
-		// (se mueve como un bloque, sin deformarse) y 0 en el borde, así la
-		// base se estira sobre el pecho en vez de cortarse. El recorrido hacia
-		// abajo es menor: ahí la copa empuja contra las costillas y un salto
-		// grande pliega la malla.
-		const firmShiftY = (firmDelta >= 0 ? 0.45 : 0.26) * firmDelta * firmScale;
-		const firmShiftZ = 0.12 * firmDelta * firmScale;
-		const firmActive = Math.abs(firmShiftY) > 1e-6 || Math.abs(firmShiftZ) > 1e-6;
-		const firmDisp = new Float32Array(count * 3);
-		if (firmActive) {
+		};
+		// Firmeza: la copa se traslada arriba/abajo como un bloque. El peso es
+		// el campo nativo (1 en el cuerpo de la mama, 0 en la raíz y el
+		// pliegue), así la base se estira en pendiente y la mama no se deforma.
+		const firmShiftY = (firmDelta >= 0 ? 0.36 : 0.26) * firmDelta * firmScale * S;
+		const firmShiftZ = 0.12 * Math.abs(firmDelta) * firmScale * S;
+		if (Math.abs(firmShiftY) > 1e-6 || Math.abs(firmShiftZ) > 1e-6) {
+			const firmDisp = new Float32Array(count * 3);
 			for (let v = 0; v < count; v++) {
-				const wf = weight[v];
-				if (wf <= 1e-5) continue;
-				const k = Math.pow(wf, 0.75);
+				const k = smoothstep(cupField[v] / 0.45);
+				if (k <= 1e-5) continue;
 				firmDisp[v * 3 + 1] = firmShiftY * k;
 				firmDisp[v * 3 + 2] = firmShiftZ * k;
 			}
-		}
-		// La relajación final de la malla usa el mismo peso del pecho.
-		const deformMask = weight;
-		for (let v = 0; v < count; v++) {
-			if (deformMask[v] <= 1e-5) continue;
-			const i = v * 3;
-			verts[i] += disp[i] + firmDisp[i];
-			verts[i + 1] += disp[i + 1] + firmDisp[i + 1];
-			verts[i + 2] += disp[i + 2] + firmDisp[i + 2];
-		}
-		// Relajación de la malla en la unión con el pecho: redondea el escalón
-		// del polo superior sin tocar el resto del cuerpo.
-		for (let pass = 0; pass < 2; pass++) {
-			const copy = new Float32Array(verts);
+			// Suavizado del campo (no de los vértices): reparte el
+			// estiramiento de la base en pendiente y elimina los pliegues del
+			// surco sin encoger el volumen. Es lineal en `firmDelta`, así que
+			// no hay salto al mover el slider desde el centro.
+			for (let pass = 0; pass < 160; pass++) {
+				const copy = new Float32Array(firmDisp);
+				for (let v = 0; v < count; v++) {
+					if (cupField[v] <= 0.02) continue;
+					const ns = neighbors[v];
+					if (!ns.length) continue;
+					const inv = 1 / ns.length;
+					for (let axis = 0; axis < 3; axis++) {
+						let sum = 0;
+						for (const n of ns) sum += copy[n * 3 + axis];
+						firmDisp[v * 3 + axis] = copy[v * 3 + axis] * 0.45 + sum * inv * 0.55;
+					}
+				}
+			}
 			for (let v = 0; v < count; v++) {
-				const w = deformMask[v];
-				if (w <= 0.02) continue;
+				if (cupField[v] <= 1e-5) continue;
+				const i = v * 3;
+				verts[i + 1] += firmDisp[i + 1];
+				verts[i + 2] += firmDisp[i + 2];
+			}
+		}
+		// Relajación suave de la copa y su borde. La malla del tórax es gruesa
+		// y el delta nativo escalado puede dejar dos triángulos girados en el
+		// pliegue interior (se ve como un hoyuelo). Se reparte la curva entre
+		// los vecinos: el volumen no cambia de forma apreciable y el pliegue
+		// queda continuo.
+		const smoothArea = new Uint8Array(count);
+		for (let v = 0; v < count; v++) smoothArea[v] = cupField[v] > 0.004 ? 1 : 0;
+		for (let ring = 0; ring < 3; ring++) {
+			const copy = new Uint8Array(smoothArea);
+			for (let v = 0; v < count; v++) {
+				if (copy[v]) continue;
 				const ns = neighbors[v];
-				if (!ns.length) continue;
-				const blend = 0.35 * Math.min(1, w);
-				const inv = 1 / ns.length;
-				for (let axis = 0; axis < 3; axis++) {
-					let sum = 0;
-					for (const n of ns) sum += copy[n * 3 + axis];
-					verts[v * 3 + axis] = copy[v * 3 + axis] * (1 - blend) + sum * inv * blend;
+				for (let k = 0; k < ns.length; k++) {
+					if (copy[ns[k]]) { smoothArea[v] = 1; break; }
 				}
 			}
 		}
-		for (let v = 0; v < count; v++) {
-			if (deformMask[v] <= 1e-5) continue;
-			const i = v * 3;
-			// La cara medial no cruza la línea media: las dos mamas se separan
-			// en un surco fino en vez de fundirse en una sola masa.
-			if (verts[i] > 0 && verts[i] < 0.02) verts[i] = 0.02;
-			if (verts[i] < 0 && verts[i] > -0.02) verts[i] = -0.02;
+		// Relajación de la copa antes del relleno de redondez.
+		const relaxPasses = 6;
+		for (let pass = 0; pass < relaxPasses; pass++) {
+			const copy = new Float32Array(verts);
+			for (let v = 0; v < count; v++) {
+				if (!smoothArea[v]) continue;
+				const ns = neighbors[v];
+				if (!ns.length) continue;
+				const inv = 1 / ns.length;
+				for (let axis = 0; axis < 3; axis++) {
+					let sum = 0;
+					for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + axis];
+					verts[v * 3 + axis] = copy[v * 3 + axis] * 0.65 + sum * inv * 0.35;
+				}
+			}
+		}
+		// La redondez se aplica al final, sobre la copa ya relajada: si se
+		// aplicara antes, la relajación se comería el relleno del perfil.
+		applyRoundness();
+		// Un par de pasadas suaves después del relleno: quitan los triángulos
+		// girados del pliegue sin comerse el perfil de bola. A redondez 0 no
+		// se ejecutan, para no tocar la talla aprobada.
+		if (roundness > 1e-5) {
+			for (let pass = 0; pass < 6; pass++) {
+				const copy = new Float32Array(verts);
+				for (let v = 0; v < count; v++) {
+					if (!smoothArea[v]) continue;
+					const ns = neighbors[v];
+					if (!ns.length) continue;
+					const inv = 1 / ns.length;
+					for (let axis = 0; axis < 3; axis++) {
+						let sum = 0;
+						for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + axis];
+						verts[v * 3 + axis] = copy[v * 3 + axis] * 0.75 + sum * inv * 0.25;
+					}
+				}
+			}
 		}
 	}
 

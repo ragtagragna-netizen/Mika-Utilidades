@@ -119,6 +119,14 @@ const PRESETS = {
   "agahari (creativo inter)": { start: 0.98, middle: 0.34, end: 0.002, pivot_1: 0.62, pivot_2: 0.50, slope_1: 0.14, slope_2: 0.10 },
   // Curva personal del usuario, con end 0.002 para evitar el acabado plastico.
   "Mi Fav": { start: 0.98, middle: 0.30, end: 0.002, pivot_1: 0.66, pivot_2: 0.42, slope_1: 0.15, slope_2: 0.12 },
+  // Finetuneo para anima-aesthetic v1.0: solo sube slope_2 para refinar
+  // manos, dedos y pies sin tocar el resto de la curva.
+  "Mi Fav (manos)": { start: 0.98, middle: 0.30, end: 0.002, pivot_1: 0.66, pivot_2: 0.42, slope_1: 0.15, slope_2: 0.16 },
+  // Misma cola de refino con slope_1 mas alto: meseta creativa mas larga.
+  "Mi Fav (manos creativo)": { start: 0.98, middle: 0.30, end: 0.002, pivot_1: 0.66, pivot_2: 0.42, slope_1: 0.19, slope_2: 0.16 },
+  // Preset del usuario para anima-aesthetic v1.0: mas meseta, pivot 1 bajo
+  // y pivote 2 en 0.38 para la cola de refino.
+  "Fav AniV1": { start: 1.00, middle: 0.42, end: 0.00, pivot_1: 0.58, pivot_2: 0.38, slope_1: 0.15, slope_2: 0.12 },
 };
 
 function widgetNamed(node, name) {

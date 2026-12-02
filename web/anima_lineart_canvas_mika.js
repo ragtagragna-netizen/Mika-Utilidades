@@ -2723,11 +2723,12 @@ app.registerExtension({
 
 
 
-		// Composición del calco (fondo blanco + calco base + capas visibles),
-		// igual que la salida "calco" del nodo.
-		// Con `keys`, solo entran el calco base y las capas incluidas (las
-		// visibles); sin `keys`, todo lo visible (salida "calco" del nodo).
-		function composeCalco(node, keys = null) {
+		// Composición del calco (fondo blanco + calco base + capas).
+		// Con `keys`, solo entran el calco base y las capas incluidas (el ⚡
+		// usa las seleccionadas, que ya son las visibles).
+		// `includeHidden` es para la salida "calco" del nodo: el ojo de cada
+		// capa es solo para el lienzo, no la saca del resultado del nodo.
+		function composeCalco(node, keys = null, includeHidden = false) {
 			const st = node._mikaLineart;
 			const allow = keys ? new Set(keys) : null;
 			const [w, h] = parseRes(resolucionWidget(node)?.value);
@@ -2739,7 +2740,7 @@ app.registerExtension({
 			ctx.fillRect(0, 0, w, h);
 			const img = st.underlayImg;
 			const t = st.underlayTransform;
-			if (img && t && (!allow || allow.has("underlay"))) {
+			if (img && t && (includeHidden || !allow || allow.has("underlay"))) {
 				ctx.save();
 				ctx.translate(t.cx, t.cy);
 				ctx.rotate(t.rot);
@@ -2748,7 +2749,7 @@ app.registerExtension({
 				ctx.restore();
 			}
 			for (const l of st.calcoLayers) {
-				if (!l.visible) continue;
+				if (!includeHidden && !l.visible) continue;
 				if (allow && !allow.has("L:" + l.id)) continue;
 				ctx.save();
 				ctx.translate(l.tf.cx, l.tf.cy);
@@ -2770,7 +2771,7 @@ app.registerExtension({
 		function writeCalco(node) {
 			const st = node._mikaLineart;
 			if (!st) return;
-			setCalcoWidget(node, composeCalco(node).toDataURL("image/png").split(",")[1]);
+			setCalcoWidget(node, composeCalco(node, null, true).toDataURL("image/png").split(",")[1]);
 			persistCalcoCache(node);
 		}
 
@@ -2933,7 +2934,7 @@ app.registerExtension({
 			const st = node._mikaLineart;
 			if (!st) return;
 			let canvas;
-			if (which === "calco") canvas = composeCalco(node);
+			if (which === "calco") canvas = composeCalco(node, null, true);
 			else if (which === "mascara") canvas = st.maskCanvas;
 			else if (which === "imagen") canvas = composeBase(node);
 			else canvas = composeOutput(node);
@@ -4493,6 +4494,12 @@ app.registerExtension({
 					if (c.calcoNameSeq) st.calcoNameSeq = c.calcoNameSeq;
 					st.layerSeq = c.layerSeq || st.layerSeq;
 					st.contentSize = c.contentSize || null;
+					// El widget "calco" no se serializa: al reconstruir el nodo
+					// (cambio de pestaña, onConfigure) ComfyUI lo deja vacío
+					// aunque las capas vuelvan de la caché. Sin esto la salida
+					// "calco" del nodo sale en blanco hasta que se toque una
+					// capa. Lo repintamos con el calco recuperado.
+					writeCalco(node);
 				}
 			}
 
