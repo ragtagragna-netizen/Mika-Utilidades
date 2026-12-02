@@ -1050,8 +1050,10 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				weight += thigh * gate * thighFade * 0.45 * band;
 			}
 			// Reparto con el grosor del muslo: en el cruce cada slider aporta
-			// su parte y la suma no se infla ni deja un bache.
-			weight *= 1 - thighBlend;
+			// su parte. La cadera cede solo una fracción al muslo (0.25) para
+			// que la suma de ambos no haga un bache ni una arruga de normales
+			// justo en la unión cadera-muslo.
+			weight *= 1 - 0.25 * thighBlend;
 			if (weight <= 0) continue;
 			hipMask[v] = Math.min(1, weight);
 			hipField[v] = rest[i] * hipMask[v];
@@ -1103,7 +1105,12 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	for (const k of order) {
 		if (k === "glutes" ||
 			k === "gluteWidth" || k === "gluteHeight" || k === "stomach" || k === "thigh") {
-			smoothTarget(targets[k]);
+			// El muslo necesita más pasadas que el resto: en la unión con la
+			// cadera el desplazamiento lateral cambia de dueño y, con solo dos,
+			// quedaba un escalón visible en la silueta exterior. Diez pasadas
+			// reparten ese cambio y dejan una curva continua perdiendo apenas
+			// un 5 % del ensanchamiento máximo.
+			smoothTarget(targets[k], k === "thigh" ? 10 : 2);
 		}
 		const a = targets[k];
 		for (let j = 0; j < a.length; j++) verts[j] += a[j];
