@@ -4716,10 +4716,10 @@ _MIKA_TANGENT_PRESETS = {
     # Misma cola de refino, con slope_1 0.15 -> 0.19: meseta creativa mas
     # larga sin perder los pasos de detalle de la variante de manos.
     "Mi Fav (manos creativo)": dict(zip(_MIKA_TANGENT_KEYS, (0.98, 0.30, 0.002, 0.66, 0.42, 0.19, 0.16))),
-    # Preset del usuario para anima-aesthetic v1.0: meseta media (0.42),
-    # pivote 1 bajo (0.58), pivote 2 en 0.38 para la cola de refino y
+    # Preset del usuario para anima-aesthetic v1.0: meseta media (0.45),
+    # pivote 1 centrado (0.50), pivote 2 en 0.38 para la cola de refino y
     # extremos en ruido puro.
-    "Fav AniV1": dict(zip(_MIKA_TANGENT_KEYS, (1.0, 0.42, 0.0, 0.58, 0.38, 0.15, 0.12))),
+    "Fav AniV1": dict(zip(_MIKA_TANGENT_KEYS, (1.0, 0.45, 0.0, 0.50, 0.38, 0.15, 0.12))),
 }
 _MIKA_TANGENT_PRESET_NAMES = list(_MIKA_TANGENT_PRESETS)
 

@@ -124,9 +124,9 @@ const PRESETS = {
   "Mi Fav (manos)": { start: 0.98, middle: 0.30, end: 0.002, pivot_1: 0.66, pivot_2: 0.42, slope_1: 0.15, slope_2: 0.16 },
   // Misma cola de refino con slope_1 mas alto: meseta creativa mas larga.
   "Mi Fav (manos creativo)": { start: 0.98, middle: 0.30, end: 0.002, pivot_1: 0.66, pivot_2: 0.42, slope_1: 0.19, slope_2: 0.16 },
-  // Preset del usuario para anima-aesthetic v1.0: mas meseta, pivot 1 bajo
-  // y pivote 2 en 0.38 para la cola de refino.
-  "Fav AniV1": { start: 1.00, middle: 0.42, end: 0.00, pivot_1: 0.58, pivot_2: 0.38, slope_1: 0.15, slope_2: 0.12 },
+  // Preset del usuario para anima-aesthetic v1.0: mas meseta, pivot 1
+  // centrado y pivote 2 en 0.38 para la cola de refino.
+  "Fav AniV1": { start: 1.00, middle: 0.45, end: 0.00, pivot_1: 0.50, pivot_2: 0.38, slope_1: 0.15, slope_2: 0.12 },
 };
 
 function widgetNamed(node, name) {
