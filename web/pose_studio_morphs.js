@@ -31,6 +31,12 @@ const smoothstep = (d) => {
 
 const segmentLengthFactor = (value) => 1 + ((value ?? 0.5) - 0.5) * 1.1;
 const NEIGHBOR_CACHE = new WeakMap();
+// Último target de muslo ya suavizado, por pack. Al mover un slider que no
+// cambia la geometría del muslo (cadera, cintura, pecho, glúteos...) el target
+// crudo sale idéntico, así que se reutiliza el suavizado en lugar de repetir
+// las pasadas en cada frame. En presets (muslo ≠ 0.5) ese ahorro es lo que
+// mantiene los deslizadores fluidos.
+const THIGH_SMOOTH_CACHE = new WeakMap();
 
 function meshNeighbors(pack, staticData, count) {
 	const indexLength = staticData.indices.length;
@@ -1085,15 +1091,21 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 
 	// Suavizado con la adyacencia real de la malla: quita las costuras donde
 	// cambia el hueso dominante (hombro, cadera) sin desplazar el conjunto.
+	// `axes` limita el trabajo a los ejes que el target realmente usa: el
+	// muslo solo desplaza X, así que promediar Y/Z (siempre cero) era un
+	// tercio del coste tirado. Seis pases en X hacen el mismo trabajo que los
+	// dos pases en XYZ de antes, así que el rebuild no se encarece.
 	const idx = staticData.indices;
-	const smoothTarget = (arr, passes = 2) => {
+	const smoothTarget = (arr, passes = 2, axes = null) => {
 		const copy = new Float32Array(arr);
+		const first = axes ? axes[0] : 0;
+		const last = axes ? axes[axes.length - 1] : 2;
 		for (let pass = 0; pass < passes; pass++) {
 			copy.set(arr);
 			for (let v = 0; v < count; v++) {
 				const ns = neighbors[v];
 				if (!ns.length) continue;
-				for (let axis = 0; axis < 3; axis++) {
+				for (let axis = first; axis <= last; axis++) {
 					let sum = 0;
 					for (const n of ns) sum += copy[n * 3 + axis];
 					arr[v * 3 + axis] = copy[v * 3 + axis] * 0.55 + (sum / ns.length) * 0.45;
@@ -1101,16 +1113,36 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			}
 		}
 	};
+	// Mismo target = mismo suavizado. Comparar 57k floats es mucho más barato
+	// que repetir las pasadas sobre la malla.
+	const sameTarget = (a, b) => {
+		if (!a || a.length !== b.length) return false;
+		for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) return false;
+		return true;
+	};
 	const order = keys.filter((k) => targets[k]);
 	for (const k of order) {
 		if (k === "glutes" ||
 			k === "gluteWidth" || k === "gluteHeight" || k === "stomach" || k === "thigh") {
-			// El muslo necesita más pasadas que el resto: en la unión con la
-			// cadera el desplazamiento lateral cambia de dueño y, con solo dos,
-			// quedaba un escalón visible en la silueta exterior. Diez pasadas
-			// reparten ese cambio y dejan una curva continua perdiendo apenas
-			// un 5 % del ensanchamiento máximo.
-			smoothTarget(targets[k], k === "thigh" ? 10 : 2);
+			if (k === "thigh") {
+				// El muslo necesita más pasadas que el resto: en la unión con la
+				// cadera el desplazamiento lateral cambia de dueño y, con solo dos,
+				// quedaba un escalón visible en la silueta exterior. Seis pasadas
+				// bastan para repartir ese cambio y dejar la curva continua. El
+				// resultado se guarda porque al mover otros sliders el target
+				// crudo no cambia y no hace falta volver a suavizarlo.
+				const cache = THIGH_SMOOTH_CACHE.get(pack);
+				const raw = targets[k];
+				if (cache && sameTarget(cache.raw, raw)) {
+					targets[k] = cache.smooth;
+				} else {
+					const rawCopy = raw.slice();
+					smoothTarget(raw, 6, [0]);
+					THIGH_SMOOTH_CACHE.set(pack, { raw: rawCopy, smooth: raw });
+				}
+			} else {
+				smoothTarget(targets[k]);
+			}
 		}
 		const a = targets[k];
 		for (let j = 0; j < a.length; j++) verts[j] += a[j];
