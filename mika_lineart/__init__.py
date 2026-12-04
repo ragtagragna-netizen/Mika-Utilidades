@@ -5,5 +5,6 @@ import warnings
 with warnings.catch_warnings():
     warnings.simplefilter("ignore", FutureWarning)
     from .registry import PREPROCESSORS, run
+    from .depth import PREPROCESSORS as DEPTH_PREPROCESSORS, run as run_depth
 
-__all__ = ["PREPROCESSORS", "run"]
+__all__ = ["PREPROCESSORS", "DEPTH_PREPROCESSORS", "run", "run_depth"]

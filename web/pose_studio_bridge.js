@@ -1,4 +1,4 @@
-// Puente entre el nodo Anima Lineart Canvas y Pose Studio 3D.
+// Puente entre el nodo Anima ControlNet Canvas y Pose Studio 3D.
 // Modelo MakeHuman CC0 con morphs, articulaciones arrastrables, varios
 // personajes y captura en blanco/negro lista para el calco.
 

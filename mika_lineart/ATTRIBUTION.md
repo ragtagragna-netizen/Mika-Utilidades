@@ -21,5 +21,7 @@ Los pesos de los modelos se descargan de HuggingFace (no se versionan en el repo
   (Anime Lineart), `erika.pth` (Manga Lineart).
 - `TheMistoAI/MistoLine` — `Anyline/MTEED.pth` (AnyLine).
 
-Se incluyen aquí para que el nodo **Anima Lineart Canvas-Mika** funcione sin
-necesitar el paquete `comfyui_controlnet_aux` instalado.
+Se incluyen aquí para que el modo lineart del nodo **Anima ControlNet
+Canvas-Mika** funcione sin necesitar el paquete `comfyui_controlnet_aux`
+instalado. Los preprocesadores de profundidad (modo depth) sí reutilizan los
+detectores de `comfyui_controlnet_aux` cuando está instalado.

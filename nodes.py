@@ -625,26 +625,36 @@ def _mika_valid_zone_names_multi(sources, zonas_json, margen=0, default_key=None
 
 
 # ----------------------------------------------------------------------
-# LINEART (Anima Lineart Canvas-Mika): preprocesadores vendorizados
+# LINEART / DEPTH (Anima ControlNet Canvas-Mika): preprocesadores
 # ----------------------------------------------------------------------
 # Los detectores viven en mika_lineart/ (ver mika_lineart/ATTRIBUTION.md).
 # _mika_preprocess devuelve PIL RGB con 255 = línea (lo que espera el canvas).
 try:  # dentro del paquete ComfyUI (import relativo)
     from .mika_lineart import PREPROCESSORS as _MIKA_PREPROCESSORS
+    from .mika_lineart import DEPTH_PREPROCESSORS as _MIKA_DEPTH_PREPROCESSORS
     from .mika_lineart import run as _mika_lineart_run
+    from .mika_lineart import run_depth as _mika_depth_run
 except ImportError:  # tests: nodes.py cargado como módulo suelto
     import os as _os, sys as _sys
     _sys.path.append(_os.path.dirname(_os.path.abspath(__file__)))
     from mika_lineart import PREPROCESSORS as _MIKA_PREPROCESSORS
+    from mika_lineart import DEPTH_PREPROCESSORS as _MIKA_DEPTH_PREPROCESSORS
     from mika_lineart import run as _mika_lineart_run
+    from mika_lineart import run_depth as _mika_depth_run
 
+
+# El combo del widget lleva ambas familias; el canvas muestra solo la del modo.
+_MIKA_ALL_PREPROCESSORS = list(_MIKA_PREPROCESSORS) + list(_MIKA_DEPTH_PREPROCESSORS)
 
 # Preprocesador con el que abre el selector (y al que se cae con un valor viejo).
 _MIKA_DEFAULT_PREPROCESSOR = "LineArtPreprocessor"
+_MIKA_DEFAULT_DEPTH_PREPROCESSOR = "DepthAnythingPreprocessor"
 
 
 def _mika_preprocess(image_pil, preprocesador=_MIKA_DEFAULT_PREPROCESSOR, resolution=512):
-    """Mapa de lineart (PIL RGB, 255 = línea) del preprocesador elegido."""
+    """Lineart (255 = línea) o profundidad (blanco = cerca) según el nombre."""
+    if preprocesador in _MIKA_DEPTH_PREPROCESSORS:
+        return _mika_depth_run(preprocesador, image_pil, resolution)
     return _mika_lineart_run(preprocesador, image_pil, resolution)
 
 # Ruta del servidor para el botón "⚡ Lineart" del canvas (no encola el grafo:
@@ -4317,20 +4327,21 @@ class ListUnpackMika:
 
 class AnimaLineartCanvasMika:
     """
-    Anima Lineart Canvas-Mika: resoluciones de Anima Resolutions-Mika +
+    Anima ControlNet Canvas-Mika: resoluciones de Anima Resolutions-Mika +
     lienzo de dibujo a mano (web/anima_lineart_canvas_mika.js) para
-    producir lineart del ControlNet-LLLite. El dibujo viaja como PNG
-    base64 en el widget oculto "dibujo".
+    producir lineart o mapas de profundidad para el ControlNet-LLLite.
+    El dibujo viaja como PNG base64 en el widget oculto "dibujo".
 
     modo="lineart": fondo negro, trazo blanco (convención de lineart).
-    modo="dibujo normal": fondo blanco, color de trazo libre.
+    modo="depth": fondo negro, trazo blanco/gris (blanco = cerca, negro =
+    lejos, la convención de los mapas de profundidad de ControlNet).
 
     Salida "calco": el calco del lienzo (base + capas unidas) sobre fondo
     blanco, para conectar a un autotagger. Viaja en el widget oculto
     "calco" (solo de sesión: no se guarda en el workflow).
     """
 
-    MODOS = ["lineart", "dibujo normal"]
+    MODOS = ["lineart", "depth"]
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -4346,9 +4357,10 @@ class AnimaLineartCanvasMika:
                 # Nombre del último archivo cargado en el lienzo (lo escribe el
                 # frontend). Se expone como salida de texto.
                 "archivo": ("STRING", {"default": ""}),
-                # Preprocesador de lineart elegido en la barra del lienzo
-                # (solo persiste; el preprocesamiento lo corre la ruta).
-                "preprocesador": (_MIKA_PREPROCESSORS, {"default": _MIKA_DEFAULT_PREPROCESSOR}),
+                # Preprocesador elegido en la barra del lienzo: lineart en modo
+                # lineart y profundidad en modo depth (solo persiste; el
+                # preprocesamiento lo corre la ruta).
+                "preprocesador": (_MIKA_ALL_PREPROCESSORS, {"default": _MIKA_DEFAULT_PREPROCESSOR}),
             },
         }
 
@@ -4360,8 +4372,9 @@ class AnimaLineartCanvasMika:
     def render(self, resolucion, modo="lineart", dibujo="", calco="", archivo="", preprocesador="lineart"):
         dims = resolucion.split(" ")[0]
         width, height = (int(v) for v in dims.split("x"))
-        bg = (0, 0, 0) if modo == "lineart" else (255, 255, 255)
-        image = _mika_lineart_to_tensor(dibujo, width, height, bg)
+        # Lineart y depth comparten el fondo negro; "dibujo normal" era el
+        # modo viejo y ahora se interpreta como depth (blanco = cerca).
+        image = _mika_lineart_to_tensor(dibujo, width, height, (0, 0, 0))
         calco_img = _mika_lineart_to_tensor(calco, width, height, (255, 255, 255))
         return (image, width, height, archivo, calco_img)
 
@@ -10031,7 +10044,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "TextListMika": "Text List-Mika",
     "ImageSaverLocalMika": "Image Saver Local-Mika",
     "ImageSaverPcMika": "Image Saver PC-Mika",
-    "AnimaLineartCanvasMika": "Anima Lineart Canvas-Mika",
+    "AnimaLineartCanvasMika": "Anima ControlNet Canvas-Mika",
     "AnimaInpaintCanvasMika": "Anima Inpaint Canvas-Mika",
     "PoseGalleryMika": "Pose Gallery-Mika",
     "ImageRegionSelectMika": "Image Region Select-Mika",

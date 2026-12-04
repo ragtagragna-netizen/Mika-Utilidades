@@ -3,16 +3,17 @@ import { api } from "/scripts/api.js";
 import { openPoseGallery, poseImageUrl } from "./pose_gallery_mika.js";
 
 // -----------------------------------------------------------------------
-// Mika · Anima Lineart Canvas
+// Mika · Anima ControlNet Canvas
 // -----------------------------------------------------------------------
 // Nodo con las resoluciones de Anima Resolutions-Mika + un lienzo para
-// dibujar/editar lineart a mano. El contenido del lienzo se guarda como
-// PNG base64 (sin prefijo "data:") en el widget oculto "dibujo"; el nodo
-// Python lo decodifica a IMAGE a la resolución elegida.
+// dibujar/editar lineart o profundidad a mano. El contenido del lienzo se
+// guarda como PNG base64 (sin prefijo "data:") en el widget oculto "dibujo";
+// el nodo Python lo decodifica a IMAGE a la resolución elegida.
 //
 // Modos:
-//   lineart       -> fondo negro, trazo blanco (convención de lineart).
-//   dibujo normal -> fondo blanco, color de trazo libre (picker).
+//   lineart -> fondo negro, trazo blanco (convención de lineart).
+//   depth   -> fondo negro, trazo blanco/gris (blanco = cerca, negro = lejos).
+// El nodo de inpaint conserva su modo "dibujo normal" (fondo blanco).
 //
 // Capas del stage, de abajo hacia arriba:
 //   stage (fondo del modo) -> canvasUnderlay (calco, referencia) -> canvasPaint (contenido)
@@ -49,8 +50,33 @@ const RES_RE = /(\d+)\s*x\s*(\d+)/;
 // Así cambiar de resolución cambia el área de dibujo, no el largo del nodo.
 const stageWidthFor = (cw, ch) => (cw >= ch ? "100%" : `calc(100% * ${cw / ch})`);
 const LIN = "lineart";
-const NORMAL = "dibujo normal";
+const DEPTH = "depth";
+const NORMAL = "dibujo normal"; // solo lo usa el nodo de inpaint
+const LEGACY_NORMAL = "dibujo normal"; // workflows viejos del canvas ControlNet
+const PICK = "pick"; // pincel que usa el color tomado con el gotero
 const ERASE_PREVIEW = "rgba(53, 215, 255, 0.55)"; // azul cielo (#35D7FF): marca la zona a borrar
+
+// Familias de preprocesadores. El combo del widget trae ambas; la barra
+// muestra solo la que corresponde al modo (lineart o depth).
+const LINEART_PREPROCESSORS = [
+	"AnyLineArtPreprocessor_aux", "CannyEdgePreprocessor", "AnimeLineArtPreprocessor",
+	"LineArtPreprocessor", "Manga2Anime_LineArt_Preprocessor",
+	"LineartStandardPreprocessor", "PyraCannyPreprocessor",
+];
+const DEPTH_PREPROCESSORS = [
+	"DepthAnythingPreprocessor", "DepthAnythingV2Preprocessor",
+	"Zoe_DepthAnythingPreprocessor", "MiDaS-DepthMapPreprocessor",
+];
+const DEFAULT_LINEART_PREPROCESSOR = "LineArtPreprocessor";
+const DEFAULT_DEPTH_PREPROCESSOR = "DepthAnythingPreprocessor";
+
+// Ícono del gotero (SVG con currentColor para seguir el tema).
+const EYEDROPPER_ICON =
+	'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">' +
+	'<path d="M4 20l1.2-3.6 8.9-8.9 2.4 2.4-8.9 8.9z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>' +
+	'<path d="M13.2 5.6l1.6-1.6a2 2 0 0 1 2.8 0l2.4 2.4a2 2 0 0 1 0 2.8l-1.6 1.6z" fill="currentColor"/>' +
+	'<path d="M4.2 17.1l2.7 2.7-3.4.7z" fill="currentColor"/>' +
+	"</svg>";
 
 // Cursores SVG (cruz chica y flecha de giro) con contorno claro+oscuro.
 const cursorUrl = (inner) =>
@@ -84,6 +110,7 @@ const SOFT_BRUSH_ICON =
 const PINCEL_KEYS = [
 	"tool", "thickness", "eraseThickness", "softThickness", "softBlur", "softGrain",
 	"maskThickness", "calcoOpacity", "shape", "font", "fontSize", "userColor",
+	"pickedColor",
 ];
 
 // Debajo de este arrastre (en píxeles de lienzo) un clic crea la figura con
@@ -366,12 +393,43 @@ app.registerExtension({
 			node.properties.mikaPincel = state;
 		}
 
-		const modo = (node) =>
-			String(modoWidget(node)?.value ?? LIN) === NORMAL ? NORMAL : LIN;
+		const modo = (node) => {
+			const value = String(modoWidget(node)?.value ?? LIN);
+			if (isInpaint) return value === LIN ? LIN : NORMAL;
+			// "dibujo normal" era el modo viejo del nodo de ControlNet.
+			return value === DEPTH || value === LEGACY_NORMAL ? DEPTH : LIN;
+		};
 		const isLineart = (node) => modo(node) === LIN;
-		const modeBg = (node) => (isLineart(node) ? "#000" : "#fff");
+		const isDepth = (node) => !isInpaint && modo(node) === DEPTH;
+		// Lineart y profundidad van sobre negro (lejos = negro); el inpaint
+		// normal sigue sobre blanco.
+		const modeBg = (node) => (isLineart(node) || isDepth(node) ? "#000" : "#fff");
 		const modeStroke = (node) =>
-			isLineart(node) ? "#fff" : (node._mikaLineart?.userColor || "#000");
+			isLineart(node) ? "#fff" : (node._mikaLineart?.userColor || (isDepth(node) ? "#fff" : "#000"));
+		const strokeColor = (node) => {
+			const st = node._mikaLineart;
+			if (!st) return "#fff";
+			if (st.tool === PICK) return st.pickedColor || st.color;
+			return st.color;
+		};
+		const preprocListFor = (node) =>
+			isDepth(node) ? DEPTH_PREPROCESSORS : LINEART_PREPROCESSORS;
+		const defaultPreprocFor = (node) =>
+			isDepth(node) ? DEFAULT_DEPTH_PREPROCESSOR : DEFAULT_LINEART_PREPROCESSOR;
+
+		// Si el preprocesador guardado es de la otra familia (o un valor viejo),
+		// lo cambia al default del modo actual. Así el backend nunca recibe un
+		// lineart en modo depth ni al revés.
+		function syncPreprocToMode(node) {
+			const w = findWidget(node, "preprocesador");
+			if (!w) return;
+			const list = preprocListFor(node);
+			const current = String(w.value ?? "");
+			if (!list.includes(current)) {
+				w.value = defaultPreprocFor(node);
+				try { w.callback?.(w.value); } catch (e) { /* no-op */ }
+			}
+		}
 
 		function parseRes(value) {
 			const m = RES_RE.exec(String(value ?? ""));
@@ -870,6 +928,7 @@ app.registerExtension({
 			if (!st) return;
 			forEachSurface(node, (s) => { s.stage.style.background = modeBg(node); });
 			st.color = modeStroke(node);
+			syncPreprocToMode(node);
 			clearOverlay(node);
 			refreshUI(node);
 			refreshWindowChrome(node);
@@ -1419,13 +1478,15 @@ app.registerExtension({
 		function createToolsGroup(node, variant = "node") {
 			const st = node._mikaLineart;
 			const brushBtn = mkButton("✏️", "Pincel");
+			const pickBtn = mkButton("🖍️", "Pincel con el color tomado con el gotero");
+			const eyedropperBtn = mkIconButton(EYEDROPPER_ICON, "Gotero: tomá un color del lienzo (trazo o calco)");
 			const eraserBtn = mkButton("🧽", "Borrador");
 			const softBtn = mkIconButton(SOFT_BRUSH_ICON, "Pincel difuminado: borde suave y/o grano tipo lápiz");
 			const shapeBtn = mkButton("▭", "Forma (elegí la figura en la lista)");
 			const textBtn = mkButton("🅣", "Texto (escribí y hacé clic en el lienzo)");
 			const selectBtn = mkButton("▚", "Seleccionar a mano alzada (lazo) un área del trazo/calco para editarla");
-			const toolBtns = { brush: brushBtn, eraser: eraserBtn, soft: softBtn, shape: shapeBtn, text: textBtn, select: selectBtn };
-			const buttons = [brushBtn, eraserBtn, softBtn, shapeBtn, textBtn, selectBtn];
+			const toolBtns = { brush: brushBtn, pick: pickBtn, eyedropper: eyedropperBtn, eraser: eraserBtn, soft: softBtn, shape: shapeBtn, text: textBtn, select: selectBtn };
+			const buttons = [brushBtn, pickBtn, eyedropperBtn, eraserBtn, softBtn, shapeBtn, textBtn, selectBtn];
 			// Herramientas de máscara: solo en el nodo de inpaint.
 			if (isInpaint) {
 				const maskBrushBtn = mkButton("🖌️", "Pincel de máscara (zona a regenerar)");
@@ -1520,7 +1581,7 @@ app.registerExtension({
 			const colorInput = document.createElement("input");
 			colorInput.type = "color";
 			colorInput.value = st.userColor || "#000000";
-			colorInput.title = "Color de trazo (dibujo normal)";
+			colorInput.title = "Color de trazo (modo depth)";
 			colorInput.style.width = "28px";
 			colorInput.style.height = "22px";
 			colorInput.style.padding = "0";
@@ -1530,6 +1591,19 @@ app.registerExtension({
 				writePincelState(node);
 				refreshUI(node);
 			});
+
+			// Muestra el color que tomó el gotero y usa el nuevo pincel.
+			const pickSwatch = document.createElement("span");
+			pickSwatch.title = "Color tomado con el gotero (lo usa el pincel 🖍️)";
+			pickSwatch.style.cssText =
+				"width:22px;height:22px;border-radius:3px;flex:0 0 auto;" +
+				"border:1px solid var(--border-color,#444);background:transparent;";
+			pickSwatch.onclick = () => {
+				st.tool = PICK;
+				writePincelState(node);
+				refreshUI(node);
+				refreshCursor(node);
+			};
 
 			// --- Formas ---
 			const shapeSel = styleInput(document.createElement("select"));
@@ -1570,15 +1644,17 @@ app.registerExtension({
 			parts.push(softGroup);
 			if (maskClearBtn) parts.push(maskClearBtn);
 			if (maskInvertBtn) parts.push(maskInvertBtn);
-			parts.push(colorInput, shapeGroup, fontGroup);
+			parts.push(colorInput, pickSwatch, shapeGroup, fontGroup);
 
 			const refresh = () => {
 				const t = st.tool;
 				shapeGroup.style.display = t === "shape" ? "inline-flex" : "none";
 				fontGroup.style.display = t === "text" ? "inline-flex" : "none";
-				thickGroup.style.display = t === "brush" || t === "shape" ? "inline-flex" : "none";
+				thickGroup.style.display = t === "brush" || t === PICK || t === "shape" ? "inline-flex" : "none";
 				eraseGroup.style.display = t === "eraser" ? "inline-flex" : "none";
 				softGroup.style.display = t === "soft" ? "inline-flex" : "none";
+				pickSwatch.style.display = t === PICK || t === "eyedropper" ? "inline-block" : "none";
+				pickSwatch.style.background = st.pickedColor || "transparent";
 				if (maskThickGroup) {
 					const maskTool = t === "maskBrush" || t === "maskErase";
 					maskThickGroup.style.display = maskTool ? "inline-flex" : "none";
@@ -1598,6 +1674,9 @@ app.registerExtension({
 					maskThick.value = String(st.maskThickness);
 				}
 				colorInput.value = st.userColor || "#000000";
+				colorInput.title = isDepth(node)
+					? "Color de trazo (modo depth)"
+					: "Color de trazo";
 				colorInput.style.display = isLineart(node) ? "none" : "";
 				shapeSel.value = st.shape;
 				fontSizeInput.value = String(st.fontSize);
@@ -1694,47 +1773,55 @@ app.registerExtension({
 			return { parts: [loadBtn, pasteEditBtn, traceBtn, pasteTraceBtn, posesBtn, pose3dBtn], refresh() {} };
 		}
 
-		// Selector de preprocesador + ⚡ (no encola el grafo).
+		// Selector de preprocesador + ⚡ (no encola el grafo). Muestra los de
+		// lineart en modo lineart y los de profundidad en modo depth.
 		function createLineartGroup(node) {
 			const st = node._mikaLineart;
 			const preprocSel = document.createElement("select");
-			preprocSel.title = "Preprocesador de lineart";
+			preprocSel.title = "Preprocesador (lineart o profundidad según el modo)";
 			preprocSel.style.cssText =
 				"font:12px sans-serif;height:22px;padding:0 4px;border:1px solid var(--border-color,#444);" +
 				"border-radius:3px;background:var(--comfy-input-bg,#222);color:var(--input-text,#eee);";
 			const preprocW = findWidget(node, "preprocesador");
-			const preprocOpts = (preprocW?.options?.values || []).slice();
-			for (const opt of (preprocOpts.length ? preprocOpts : ["LineArtPreprocessor"])) {
-				const o = document.createElement("option");
-				o.value = opt;
-				o.textContent = opt;
-				preprocSel.appendChild(o);
-			}
-			// Un workflow viejo puede traer un valor que ya no existe (p. ej. "lineart"):
-			// caer al primero (el default) y dejarlo escrito en el widget.
-			const fallbackPp = preprocOpts[0] || "LineArtPreprocessor";
-			let curPp = String(preprocW?.value || "");
-			if (!preprocOpts.includes(curPp)) {
-				curPp = fallbackPp;
-				if (preprocW) {
-					preprocW.value = curPp;
-					try { preprocW.callback?.(curPp); } catch (e) { /* no-op */ }
+			let shownFamily = null;
+
+			const rebuild = () => {
+				const list = preprocListFor(node);
+				preprocSel.innerHTML = "";
+				for (const opt of list) {
+					const o = document.createElement("option");
+					o.value = opt;
+					o.textContent = opt;
+					preprocSel.appendChild(o);
 				}
-			}
-			preprocSel.value = curPp;
+				// Un workflow viejo puede traer un valor de la otra familia (o
+				// uno que ya no existe): caer al default del modo.
+				syncPreprocToMode(node);
+				const cur = String(preprocW?.value ?? defaultPreprocFor(node));
+				preprocSel.value = list.includes(cur) ? cur : defaultPreprocFor(node);
+			};
+
 			preprocSel.onchange = () => {
 				if (!preprocW) return;
 				preprocW.value = preprocSel.value;
 				try { preprocW.callback?.(preprocSel.value); } catch (e) { /* no-op */ }
 				refreshUI(node);
 			};
-			const bolt = mkButton("⚡", "Crear un lineart desde una o más capas de calco seleccionadas (no ejecuta el workflow)");
+			const bolt = mkButton("⚡", "Crear un mapa desde una o más capas de calco seleccionadas (no ejecuta el workflow)");
 			bolt.onclick = () => { runLineartFromCalco(node); };
 			const refresh = () => {
+				const family = isDepth(node) ? "depth" : "lineart";
+				if (shownFamily !== family) {
+					shownFamily = family;
+					rebuild();
+				}
 				const w = findWidget(node, "preprocesador");
 				if (w?.value != null) preprocSel.value = String(w.value);
 				bolt.textContent = st.lineartBusy ? "⚡ …" : "⚡";
 				bolt.disabled = !!st.lineartBusy;
+				bolt.title = isDepth(node)
+					? "Crear un mapa de profundidad desde una o más capas de calco seleccionadas (no ejecuta el workflow)"
+					: "Crear un lineart desde una o más capas de calco seleccionadas (no ejecuta el workflow)";
 			};
 			refresh();
 			return { parts: [preprocSel, bolt], refresh };
@@ -1990,7 +2077,7 @@ app.registerExtension({
 			node.setDirtyCanvas(true, true);
 		}
 
-		// --- ⚡ Lineart desde el calco (no encola el grafo) ---
+		// --- ⚡ Lineart / depth desde el calco (no encola el grafo) ---
 		// Vuelca el lineart devuelto por el servidor en la capa de trazo.
 		function paintMaskIntoPaint(node, dataUrl) {
 			return new Promise((resolve) => {
@@ -2046,21 +2133,56 @@ app.registerExtension({
 			});
 		}
 
+		// Vuelca el mapa de profundidad devuelto por el servidor en el trazo.
+		// A diferencia del lineart, acá la imagen YA es el resultado (grises
+		// con blanco = cerca): se pega tal cual, sin usar el alfa como máscara.
+		function paintDepthIntoPaint(node, dataUrl) {
+			return new Promise((resolve) => {
+				const st = node._mikaLineart;
+				const m = new Image();
+				m.onload = () => {
+					const W = st.paint.width;
+					const H = st.paint.height;
+					pushUndo(node);
+					bakePaintTf(node);
+					const ctx = paintCtx(node);
+					ctx.globalCompositeOperation = "source-over";
+					clearOverlay(node);
+					// El mapa de profundidad cubre todo el lienzo: reemplaza el
+					// contenido del trazo para que no quede mezclado con un
+					// lineart o un dibujo previo.
+					ctx.clearRect(0, 0, W, H);
+					ctx.drawImage(m, 0, 0, W, H);
+					st.dirty = true;
+					renderPreview(node);
+					write(node);
+					resolve();
+				};
+				m.onerror = () => resolve();
+				m.src = dataUrl;
+			});
+		}
+
 		async function runLineartFromCalco(node) {
 			const st = node._mikaLineart;
+			const depth = isDepth(node);
+			const noun = depth ? "mapa de profundidad" : "lineart";
 			// Solo cuentan el calco base o las capas de calco (no el trazo) y
 			// solo las visibles: selectedLayers ya filtra por visibilidad.
 			const keys = selectedLayers(node).filter(
 				(k) => k === "underlay" || String(k).startsWith("L:"),
 			);
 			if (!keys.length) {
-				alert("[Mika] Seleccioná una o más capas de calco para pasarlas a lineart.");
+				alert(`[Mika] Seleccioná una o más capas de calco para pasarlas a ${noun}.`);
 				return;
 			}
 			// Componer en el espacio del lienzo respeta las transformaciones.
-			const srcCanvas = composeCalco(node, keys);
+			// Lineart trabaja sobre blanco; profundidad, sobre negro (lejos).
+			const srcCanvas = composeCalco(node, keys, false, depth ? "#000" : "#fff");
 
-			const preproc = String(findWidget(node, "preprocesador")?.value || "LineArtPreprocessor");
+			const list = preprocListFor(node);
+			let preproc = String(findWidget(node, "preprocesador")?.value || "");
+			if (!list.includes(preproc)) preproc = defaultPreprocFor(node);
 			// Misma resolución de trabajo que el workflow del AIO.
 			const resolution = 512;
 
@@ -2075,9 +2197,10 @@ app.registerExtension({
 				});
 				const j = await r.json();
 				if (!r.ok || !j.image) throw new Error(j.error || `HTTP ${r.status}`);
-				await paintMaskIntoPaint(node, j.image);
+				if (depth) await paintDepthIntoPaint(node, j.image);
+				else await paintMaskIntoPaint(node, j.image);
 			} catch (e) {
-				alert("[Mika] No se pudo generar el lineart: " + ((e && e.message) || e));
+				alert(`[Mika] No se pudo generar el ${noun}: ` + ((e && e.message) || e));
 			} finally {
 				st.lineartBusy = false;
 				refreshUI(node);
@@ -2092,7 +2215,8 @@ app.registerExtension({
 			const st = node._mikaLineart;
 			if (!st?.editorTitle) return;
 			const [w, h] = parseRes(resolucionWidget(node)?.value);
-			st.editorTitle.textContent = `Editor de lineart — ${w} × ${h} · ${isLineart(node) ? "lineart" : "dibujo"}`;
+			const modeLabel = isLineart(node) ? "lineart" : (isDepth(node) ? "depth" : "dibujo");
+			st.editorTitle.textContent = `Editor de ControlNet — ${w} × ${h} · ${modeLabel}`;
 			updateZoomReadout(node);
 		}
 
@@ -2370,7 +2494,7 @@ app.registerExtension({
 			st.layerPanels.push({ el: listEl, mode: "list" });
 
 			addSection("Opacidad del calco", registerUISet(node, createOpacityGroup(node), "window"));
-			addSection("Lineart", registerUISet(node, createLineartGroup(node), "window"));
+			addSection("Preprocesador", registerUISet(node, createLineartGroup(node), "window"));
 
 			const transformSec = addSection("Transformar", registerUISet(node, createTransformGroup(node), "window"));
 			const mergeSet = registerUISet(node, createMergeGroup(node), "window");
@@ -2503,7 +2627,7 @@ app.registerExtension({
 			const st = node._mikaLineart;
 			// El círculo del pincel solo se oculta si hay una transformación
 			// en curso: tener una capa seleccionada no cambia el cursor.
-			if (!st || !surface?.brushCursor || st.transformMode || st.tool === "text" || st.tool === "select" || st.textObj || st.shapeObj || st.sel) return;
+			if (!st || !surface?.brushCursor || st.transformMode || st.tool === "text" || st.tool === "select" || st.tool === "eyedropper" || st.textObj || st.shapeObj || st.sel) return;
 			const c = surface.preview;
 			const r = c.getBoundingClientRect();
 			if (!r.width || !r.height) return;
@@ -2728,7 +2852,7 @@ app.registerExtension({
 		// usa las seleccionadas, que ya son las visibles).
 		// `includeHidden` es para la salida "calco" del nodo: el ojo de cada
 		// capa es solo para el lienzo, no la saca del resultado del nodo.
-		function composeCalco(node, keys = null, includeHidden = false) {
+		function composeCalco(node, keys = null, includeHidden = false, bg = "#fff") {
 			const st = node._mikaLineart;
 			const allow = keys ? new Set(keys) : null;
 			const [w, h] = parseRes(resolucionWidget(node)?.value);
@@ -2736,7 +2860,7 @@ app.registerExtension({
 			tmp.width = w;
 			tmp.height = h;
 			const ctx = tmp.getContext("2d");
-			ctx.fillStyle = "#fff";
+			ctx.fillStyle = bg;
 			ctx.fillRect(0, 0, w, h);
 			const img = st.underlayImg;
 			const t = st.underlayTransform;
@@ -2759,6 +2883,60 @@ app.registerExtension({
 				ctx.restore();
 			}
 			return tmp;
+		}
+
+		// Color del lienzo en un punto (calco visible + trazo), con el fondo del
+		// modo para las zonas transparentes. Lo usa el gotero.
+		function colorAtCanvas(node, cx, cy) {
+			const st = node._mikaLineart;
+			const [w, h] = parseRes(resolucionWidget(node)?.value);
+			const tmp = document.createElement("canvas");
+			tmp.width = w;
+			tmp.height = h;
+			const ctx = tmp.getContext("2d");
+			ctx.fillStyle = modeBg(node);
+			ctx.fillRect(0, 0, w, h);
+
+			// Calco base.
+			const img = st.underlayImg;
+			const ut = st.underlayTransform;
+			if (img && ut && st.underlayVisible !== false) {
+				ctx.save();
+				ctx.translate(ut.cx, ut.cy);
+				ctx.rotate(ut.rot);
+				ctx.scale(ut.sx, ut.sy);
+				ctx.drawImage(img, -img.width / 2, -img.height / 2);
+				ctx.restore();
+			}
+			// Capas de calco visibles.
+			for (const l of st.calcoLayers) {
+				if (!l.visible) continue;
+				ctx.save();
+				ctx.translate(l.tf.cx, l.tf.cy);
+				ctx.rotate(l.tf.rot);
+				ctx.scale(l.tf.sx, l.tf.sy);
+				ctx.drawImage(l.src, -l.w / 2, -l.h / 2);
+				ctx.restore();
+			}
+			// Trazo, con su transformación viva.
+			const t = paintTf(node);
+			ctx.save();
+			ctx.translate(t.cx, t.cy);
+			ctx.rotate(t.rot);
+			ctx.scale(t.sx, t.sy);
+			ctx.drawImage(st.paint, -st.paint.width / 2, -st.paint.height / 2);
+			ctx.restore();
+
+			const x = Math.max(0, Math.min(w - 1, Math.round(cx)));
+			const y = Math.max(0, Math.min(h - 1, Math.round(cy)));
+			try {
+				const d = ctx.getImageData(x, y, 1, 1).data;
+				const hex = (v) => v.toString(16).padStart(2, "0");
+				return `#${hex(d[0])}${hex(d[1])}${hex(d[2])}`;
+			} catch (e) {
+				// Imagen de otro origen sin CORS: no se puede leer el píxel.
+				return modeBg(node);
+			}
 		}
 
 		function setCalcoWidget(node, value) {
@@ -3000,9 +3178,11 @@ app.registerExtension({
 					rw.callback?.(project.resolucion);
 				}
 				const mw = modoWidget(node);
-				if (project.modo && mw && project.modo !== mw.value) {
-					mw.value = project.modo;
-					mw.callback?.(project.modo);
+				let projectMode = project.modo;
+				if (!isInpaint && projectMode === LEGACY_NORMAL) projectMode = DEPTH;
+				if (projectMode && mw && projectMode !== mw.value) {
+					mw.value = projectMode;
+					mw.callback?.(projectMode);
 				}
 				const paint = paintCtx(node);
 				paint.setTransform(1, 0, 0, 1, 0, 0);
@@ -4304,6 +4484,13 @@ app.registerExtension({
 			const ppw = node.widgets?.find((w) => w.name === "preprocesador");
 			if (ppw) ppw.hidden = true;
 
+			// Migración: el nodo de ControlNet ya no tiene "dibujo normal"
+			// (ahora es "depth"). El de inpaint lo conserva.
+			const mwMode = modoWidget(node);
+			const migratedLegacyMode =
+				!isInpaint && String(mwMode?.value ?? "") === LEGACY_NORMAL;
+			if (migratedLegacyMode) mwMode.value = DEPTH;
+
 			// Si ComfyUI reconstruye el nodo (cambio de pestaña, onConfigure,
 			// deshacer del grafo) la ventana vieja quedaría huérfana: cerrarla
 			// antes de rearmar la superficie.
@@ -4417,7 +4604,8 @@ app.registerExtension({
 				tool: "soft", shape: "rect", font: "Arial", fontSize: 48, text: "", thickness: 1, eraseThickness: 40,
 				softScratch, softThickness: 2, softBlur: 1, softGrain: 80, softPts: null, grainTile: null, grainRand: null, _grainFor: null, _grainPat: null,
 				calcoOpacity: 40,
-				userColor: "#000",
+				userColor: isInpaint ? "#000" : "#fff",
+				pickedColor: isInpaint ? "#000" : "#fff",
 				color: modeStroke(node), dirty: false, erasePoints: null,
 				eraseContentPts: null,
 				cursorPos: null,
@@ -4459,7 +4647,7 @@ app.registerExtension({
 			}
 
 			if (prevState) {
-				for (const k of ["underlayImg", "underlayTransform", "underlayVisible", "transformMode", "freeResize", "tool", "shape", "font", "fontSize", "thickness", "eraseThickness", "softThickness", "softBlur", "softGrain", "calcoOpacity", "userColor", "contentSize", "calcoLayers", "selection", "layerSeq", "calcoNameSeq", "baseImg", "baseSrc", "maskThickness"]) {
+				for (const k of ["underlayImg", "underlayTransform", "underlayVisible", "transformMode", "freeResize", "tool", "shape", "font", "fontSize", "thickness", "eraseThickness", "softThickness", "softBlur", "softGrain", "calcoOpacity", "userColor", "pickedColor", "contentSize", "calcoLayers", "selection", "layerSeq", "calcoNameSeq", "baseImg", "baseSrc", "maskThickness"]) {
 					if (prevState[k] !== undefined) st[k] = prevState[k];
 				}
 				const ow = prevState.paint?.width;
@@ -4479,6 +4667,13 @@ app.registerExtension({
 				// Arranque limpio (recarga del workflow): el trazo ya viene
 				// horneado en el widget "dibujo", sin transformación viva.
 				st.paintTransform = null;
+			}
+
+			// En "dibujo normal" el color por defecto era negro (fondo blanco).
+			// Al migrar a depth (fondo negro) ese negro quedaría invisible.
+			if (migratedLegacyMode) {
+				const c = String(st.userColor || "").toLowerCase();
+				if (c === "#000" || c === "#000000") st.userColor = "#fff";
 			}
 
 			// Si ComfyUI recreó el nodo (p. ej. al cambiar de pestaña de
@@ -4570,10 +4765,12 @@ app.registerExtension({
 			};
 
 			// Lápiz: dibuja en la fuente y en la capa visible (transformada).
+			// El pincel "pick" usa el color del gotero; el resto, el del modo.
 			const strokeTo = (x, y) => {
-				seg(paintCtx(node), x, y, st.thickness, "source-over", st.color);
+				const color = strokeColor(node);
+				seg(paintCtx(node), x, y, st.thickness, "source-over", color);
 				forEachSurface(node, (s) => {
-					withTf(node, s.preview.getContext("2d"), (ctx) => seg(ctx, x, y, st.thickness, "source-over", st.color));
+					withTf(node, s.preview.getContext("2d"), (ctx) => seg(ctx, x, y, st.thickness, "source-over", color));
 				});
 				last = [x, y];
 			};
@@ -4909,6 +5106,17 @@ app.registerExtension({
 					bakePaintTf(node);
 
 					hideCursor(node);
+					if (st.tool === "eyedropper") {
+						const [cx, cy] = posCanvas(e, surface);
+						st.pickedColor = colorAtCanvas(node, cx, cy);
+						// Después de tomar el color queda activo el pincel que
+						// lo usa, listo para dibujar.
+						st.tool = PICK;
+						writePincelState(node);
+						refreshUI(node);
+						refreshCursor(node);
+						return;
+					}
 					if (st.tool === "text") {
 						if (!st.text) { alert("Escribí un texto en el campo antes de colocarlo."); return; }
 						pushUndo(node);

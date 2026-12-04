@@ -14,7 +14,7 @@ import { app } from "/scripts/app.js";
 // oculto "seleccion" (JSON {id, estilo, angulo}).
 //
 // openPoseGallery() también se usa desde la ventana editor del Anima
-// Lineart Canvas-Mika: allí la pose seleccionada va como capa de calco.
+// ControlNet Canvas-Mika: allí la pose seleccionada va como capa de calco.
 // Las poses de POSE-DB no tienen estilo 3d: con ese estilo se ve su line
 // art, y un ángulo sin imagen cae al primero disponible.
 // -----------------------------------------------------------------------
@@ -311,7 +311,7 @@ export async function openPoseGallery({ node, onSelect } = {}) {
 	const calcoBtn = document.createElement("button");
 	calcoBtn.dataset.mika = "pose-calco-btn";
 	calcoBtn.textContent = "🖼️ A calco";
-	calcoBtn.title = "Mandar esta pose como capa de calco del Anima Lineart Canvas";
+	calcoBtn.title = "Mandar esta pose como capa de calco del Anima ControlNet Canvas";
 	calcoBtn.style.cssText = copyBtn.style.cssText;
 	// Con más de un Lineart en el workflow, se elige el destino por ID.
 	const calcoSel = document.createElement("select");
@@ -370,8 +370,8 @@ export async function openPoseGallery({ node, onSelect } = {}) {
 		calcoSel.style.display = targets.length > 1 ? "" : "none";
 		calcoBtn.disabled = !targets.length;
 		calcoBtn.title = targets.length
-			? "Mandar esta pose como capa de calco del Anima Lineart Canvas"
-			: "No hay ningún Anima Lineart Canvas en este workflow";
+			? "Mandar esta pose como capa de calco del Anima ControlNet Canvas"
+			: "No hay ningún Anima ControlNet Canvas en este workflow";
 		return targets;
 	};
 
@@ -549,7 +549,7 @@ export async function openPoseGallery({ node, onSelect } = {}) {
 				? targets[0]
 				: targets.find((t) => String(t.id) === calcoSel.value);
 			if (!node2) {
-				showCalcoMsg("No hay ningún Anima Lineart Canvas en este workflow.", false);
+				showCalcoMsg("No hay ningún Anima ControlNet Canvas en este workflow.", false);
 				return;
 			}
 			// Se fija acá lo que se manda: si el usuario cambia de pose,
