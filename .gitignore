@@ -8,8 +8,10 @@ venv/
 .playwright-mcp/
 *.log
 
-# Listas de presets personales (se crean solas en runtime; no se publican)
-presets/
+# Listas de prompts personales (grandes; no se publican). El catálogo de
+# presets de curva (tangent_curve_presets.json) SÍ se versiona.
+presets/*
+!presets/tangent_curve_presets.json
 
 # Workflows de ejemplo: se quedan locales (traen prompts y recetas propias)
 workflows/

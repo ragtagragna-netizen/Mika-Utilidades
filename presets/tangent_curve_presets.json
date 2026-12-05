@@ -1,0 +1,50 @@
+{
+  "presets": {
+    "Mi Fav": {
+      "start": 0.98,
+      "middle": 0.3,
+      "end": 0.002,
+      "pivot_1": 0.66,
+      "pivot_2": 0.42,
+      "slope_1": 0.15,
+      "slope_2": 0.12
+    },
+    "Mi Fav (manos)": {
+      "start": 0.98,
+      "middle": 0.3,
+      "end": 0.002,
+      "pivot_1": 0.66,
+      "pivot_2": 0.42,
+      "slope_1": 0.15,
+      "slope_2": 0.16
+    },
+    "Mi Fav (manos creativo)": {
+      "start": 0.98,
+      "middle": 0.3,
+      "end": 0.002,
+      "pivot_1": 0.66,
+      "pivot_2": 0.42,
+      "slope_1": 0.19,
+      "slope_2": 0.16
+    },
+    "Fav AniV1": {
+      "start": 1.0,
+      "middle": 0.45,
+      "end": 0.0,
+      "pivot_1": 0.5,
+      "pivot_2": 0.38,
+      "slope_1": 0.15,
+      "slope_2": 0.12
+    },
+    "Fav2 AniV1": {
+      "start": 1.0,
+      "middle": 0.5,
+      "end": 0.0,
+      "pivot_1": 0.55,
+      "pivot_2": 0.4,
+      "slope_1": 0.15,
+      "slope_2": 0.12
+    }
+  },
+  "hidden": []
+}

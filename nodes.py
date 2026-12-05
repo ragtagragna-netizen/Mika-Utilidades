@@ -4981,15 +4981,198 @@ _MIKA_TANGENT_PRESETS = {
     # misma cola de refino (0.15 / 0.12).
     "Fav2 AniV1": dict(zip(_MIKA_TANGENT_KEYS, (1.0, 0.50, 0.0, 0.55, 0.40, 0.15, 0.12))),
 }
-_MIKA_TANGENT_PRESET_NAMES = list(_MIKA_TANGENT_PRESETS)
+# ----------------------------------------------------------------------
+# PRESETS EDITABLES DE LA CURVA
+#
+# La ventana flotante del nodo (clic derecho > "Presets de curva...") guarda
+# en presets/tangent_curve_presets.json, el catálogo local del paquete que SÍ
+# se versiona en el repositorio. El archivo superpone cambios sobre los
+# presets base:
+#   {"presets": {nombre: {los 7 valores}}, "hidden": [base ocultos]}
+# Un preset base editado se guarda en "presets" con el mismo nombre (override)
+# y uno borrado se apunta en "hidden" (así se puede restaurar).
+# ----------------------------------------------------------------------
+_MIKA_TANGENT_PRESET_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "presets")
+_MIKA_TANGENT_PRESET_FILE = os.path.join(
+    _MIKA_TANGENT_PRESET_DIR, "tangent_curve_presets.json")
+_MIKA_TANGENT_PRESET_CACHE = {"stamp": None, "doc": None}
+_MIKA_TANGENT_PRESET_LIMITS = {
+    "start": (0.0, 1.0), "middle": (0.0, 1.0), "end": (0.0, 1.0),
+    "pivot_1": (0.0, 1.0), "pivot_2": (0.0, 1.0),
+    "slope_1": (0.01, 10.0), "slope_2": (0.01, 10.0),
+}
+#: Nombres base en orden de declaración (sin "personalizado").
+_MIKA_TANGENT_BUILTIN_NAMES = [
+    name for name in _MIKA_TANGENT_PRESETS if name != "personalizado"]
+
+
+def _mika_tangent_empty_doc():
+    return {"presets": {}, "hidden": []}
+
+
+def _mika_tangent_clean_values(raw):
+    """Valida y normaliza los 7 valores; None si falta alguno o se sale."""
+    if not isinstance(raw, dict):
+        return None
+    values = {}
+    for key in _MIKA_TANGENT_KEYS:
+        try:
+            value = float(raw.get(key))
+        except (TypeError, ValueError):
+            return None
+        low, high = _MIKA_TANGENT_PRESET_LIMITS[key]
+        if not math.isfinite(value) or value < low or value > high:
+            return None
+        values[key] = round(value, 3)
+    return values
+
+
+def _mika_tangent_normalize_doc(raw):
+    """Deja solo lo que entiende el formato; ignora basura sin romper."""
+    doc = _mika_tangent_empty_doc()
+    if not isinstance(raw, dict):
+        return doc
+    presets = raw.get("presets")
+    if isinstance(presets, dict):
+        for name, values in presets.items():
+            name = str(name).strip()[:64]
+            clean = _mika_tangent_clean_values(values)
+            if name and name.lower() != "personalizado" and clean is not None:
+                doc["presets"][name] = clean
+    hidden = raw.get("hidden")
+    if isinstance(hidden, list):
+        doc["hidden"] = [
+            str(name).strip()[:64] for name in hidden if str(name).strip()]
+    return doc
+
+
+def _mika_tangent_read_doc():
+    """Lee el JSON local con caché por mtime (archivo ausente o roto = vacío)."""
+    path = _MIKA_TANGENT_PRESET_FILE
+    try:
+        stamp = (os.stat(path).st_mtime_ns, os.path.getsize(path))
+    except OSError:
+        return _mika_tangent_empty_doc()
+    if _MIKA_TANGENT_PRESET_CACHE["stamp"] == stamp:
+        return _MIKA_TANGENT_PRESET_CACHE["doc"]
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        raw = {}
+    doc = _mika_tangent_normalize_doc(raw)
+    _MIKA_TANGENT_PRESET_CACHE["stamp"] = stamp
+    _MIKA_TANGENT_PRESET_CACHE["doc"] = doc
+    return doc
+
+
+def _mika_tangent_write_doc(doc):
+    path = _MIKA_TANGENT_PRESET_FILE
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(doc, handle, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    _MIKA_TANGENT_PRESET_CACHE["stamp"] = None
+    _MIKA_TANGENT_PRESET_CACHE["doc"] = None
+
+
+def _mika_tangent_preset_table():
+    """Presets base + overrides locales - ocultos, en orden."""
+    table = dict(_MIKA_TANGENT_PRESETS)
+    doc = _mika_tangent_read_doc()
+    for name in doc["hidden"]:
+        table.pop(name, None)
+    table.update(doc["presets"])
+    return table
+
+
+def _mika_tangent_preset_names():
+    table = _mika_tangent_preset_table()
+    return ["personalizado"] + [
+        name for name in table if name != "personalizado"]
+
+
+def _mika_tangent_preset_state():
+    """Lo que consume la ventana del frontend."""
+    table = _mika_tangent_preset_table()
+    doc = _mika_tangent_read_doc()
+    return {
+        "presets": {
+            name: dict(values) for name, values in table.items()
+            if name != "personalizado" and values
+        },
+        "base_presets": {
+            name: dict(_MIKA_TANGENT_PRESETS[name])
+            for name in _MIKA_TANGENT_BUILTIN_NAMES
+        },
+        "builtins": _MIKA_TANGENT_BUILTIN_NAMES,
+        "custom": doc["presets"],
+        "hidden": doc["hidden"],
+    }
+
+
+def _mika_tangent_preset_mutate(body):
+    """Aplica una acción ("save"/"delete"/"reset"/"reset_all").
+
+    Devuelve None si salió bien o un mensaje de error para el frontend.
+    """
+    if not isinstance(body, dict):
+        return "Petición inválida."
+    action = str(body.get("action", "")).lower()
+    name = str(body.get("name", "")).strip()
+    original = str(body.get("original", "")).strip()
+    doc = _mika_tangent_read_doc()
+    presets = dict(doc["presets"])
+    hidden = list(doc["hidden"])
+
+    if action == "reset_all":
+        _mika_tangent_write_doc(_mika_tangent_empty_doc())
+        return None
+
+    if action not in ("save", "delete", "reset"):
+        return "Acción desconocida."
+    if not name:
+        return "Escribí un nombre para el preset."
+    if name.lower() == "personalizado":
+        return "'personalizado' es una opción reservada."
+    if len(name) > 64:
+        return "El nombre no puede pasar de 64 caracteres."
+
+    if action == "save":
+        values = _mika_tangent_clean_values(body.get("values"))
+        if values is None:
+            return ("Algún valor está fuera de rango: la curva va de 0 a 1 "
+                    "y las pendientes de 0.01 a 10.")
+        presets[name] = values
+        hidden = [entry for entry in hidden if entry != name]
+        # Renombrar un preset propio mueve la entrada; renombrar uno base
+        # deja el original intacto y crea una copia con el nombre nuevo.
+        if original and original != name and original in presets:
+            presets.pop(original)
+        if original and original != name and original not in _MIKA_TANGENT_PRESETS:
+            hidden = [entry for entry in hidden if entry != original]
+    elif action == "delete":
+        presets.pop(name, None)
+        if name in _MIKA_TANGENT_PRESETS and name not in hidden:
+            hidden.append(name)
+    elif action == "reset":
+        presets.pop(name, None)
+        hidden = [entry for entry in hidden if entry != name]
+
+    _mika_tangent_write_doc({"presets": presets, "hidden": hidden})
+    return None
 
 
 def _mika_preset_input_type():
     """El combo de presets, para los nodos que usan la curva."""
-    return (_MIKA_TANGENT_PRESET_NAMES,
+    return (_mika_tangent_preset_names(),
             {"default": "personalizado",
              "tooltip": "Curva rápida: estable / medio / más tags / original. "
-                        "Al tocar cualquier ajuste pasa a 'personalizado'."})
+                        "Clic derecho en el nodo > 'Presets de curva...' para "
+                        "añadir, editar o borrar presets. Al tocar cualquier "
+                        "ajuste pasa a 'personalizado'."})
 
 
 def _mika_apply_preset(preset, values):
@@ -4998,10 +5181,30 @@ def _mika_apply_preset(preset, values):
     Solo aplica si el preset existe y **ninguno** de los 7 valores vino
     explícitamente (ni widget ni cable desde Sigma Curve-Mika).
     """
-    preset_values = _MIKA_TANGENT_PRESETS.get(preset)
+    preset_values = _mika_tangent_preset_table().get(preset)
     if preset_values is None or any(value is not None for value in values):
         return values
     return tuple(float(preset_values[key]) for key in _MIKA_TANGENT_KEYS)
+
+
+if PromptServer is not None and PromptServer.instance is not None:
+    @PromptServer.instance.routes.get("/mika/tangent_presets")
+    async def _mika_tangent_presets_get(request):
+        from aiohttp import web as _web
+        return _web.json_response(_mika_tangent_preset_state())
+
+    @PromptServer.instance.routes.post("/mika/tangent_presets")
+    async def _mika_tangent_presets_post(request):
+        from aiohttp import web as _web
+        try:
+            body = await request.json()
+        except ValueError:
+            return _web.json_response(
+                {"error": "El cuerpo no es JSON válido."}, status=400)
+        error = _mika_tangent_preset_mutate(body)
+        if error:
+            return _web.json_response({"error": error}, status=400)
+        return _web.json_response(_mika_tangent_preset_state())
 
 
 def _mika_curve_values(start, middle, end, pivot_1, pivot_2, slope_1, slope_2,
@@ -5201,6 +5404,13 @@ class CustomSamplerTangentMika:
             },
         }
 
+    @classmethod
+    def VALIDATE_INPUTS(cls, preset="personalizado", **kwargs):
+        # Un preset local puede borrarse desde la ventana del nodo. Un
+        # workflow viejo conserva sus 7 valores en los widgets, así que se
+        # acepta cualquier nombre: si ya no existe se usa "personalizado".
+        return True
+
     def sample(self, model, seed, steps, cfg, sampler_name, positive, negative,
                latent_image, vae, denoise=1.0, add_noise=True,
                start=None, middle=None, end=None, pivot_1=None, pivot_2=None,
@@ -5381,6 +5591,12 @@ class CustomSamplerSchedulerMika:
                 "preset": _mika_preset_input_type(),
             },
         }
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, preset="personalizado", **kwargs):
+        # Igual que en el Tangent: nombres de presets locales borrados no
+        # invalidan un workflow que ya trae la curva en los widgets.
+        return True
 
     def sample(self, model, seed, steps, cfg, sampler_name, scheduler,
                positive, negative, latent_image, vae, denoise=1.0, add_noise=True,
