@@ -14,6 +14,7 @@ import base64
 import hashlib
 import requests
 import re
+import math
 import json
 import folder_paths
 import time
@@ -1088,6 +1089,75 @@ class SwitchBypassMika:
     def IS_CHANGED(cls, **kwargs):
         # Re-ejecutar si cambia el estado de bypass de cualquier input.
         return tuple(bool(kwargs.get(f"bypass_{i}")) for i in range(1, 51))
+
+
+class SwitchValueMika:
+    """
+    Switch Value-Mika: como Switch Bypass-Mika, pero en vez de pasar el dato
+    del nodo conectado devuelve un valor escrito a mano para cada slot
+    (texto, entero o float). Elige el primer slot conectado cuyo nodo origen
+    no esté en bypass y devuelve su `valor_i`.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "number_of_inputs": ("INT", {"default": 2, "min": 2, "max": 50, "step": 1}),
+                "tipo_valor": (["texto", "entero", "float"], {"default": "texto"}),
+            },
+            "optional": {
+                **{f"valor_{i}": ("STRING", {"default": "", "multiline": False}) for i in range(1, 51)},
+                **{f"bypass_{i}": ("BOOLEAN", {"default": False}) for i in range(1, 51)},
+            },
+            "hidden": {
+                **{f"input_{i}": ("*", {"forceInput": True}) for i in range(1, 51)},
+                "unique_id": "UNIQUE_ID",
+            },
+        }
+
+    RETURN_TYPES = ("*",)
+    RETURN_NAMES = ("valor",)
+    FUNCTION = "switch"
+    CATEGORY = "Mika Utilidades/utils"
+
+    @staticmethod
+    def _convert(raw, tipo):
+        if tipo == "entero":
+            try:
+                number = float(str(raw).strip().replace(",", "."))
+            except (TypeError, ValueError):
+                return 0
+            return int(number) if math.isfinite(number) else 0
+        if tipo == "float":
+            try:
+                number = float(str(raw).strip().replace(",", "."))
+            except (TypeError, ValueError):
+                return 0.0
+            return number if math.isfinite(number) else 0.0
+        return "" if raw is None else str(raw)
+
+    def switch(self, number_of_inputs, tipo_valor="texto", **kwargs):
+        # 1) Primer slot conectado y no bloqueado.
+        for i in range(1, number_of_inputs + 1):
+            if kwargs.get(f"input_{i}") is not None and not _mika_coerce_bool(
+                kwargs.get(f"bypass_{i}"), False
+            ):
+                return (self._convert(kwargs.get(f"valor_{i}", ""), tipo_valor),)
+        # 2) Todo en bypass: primer slot con input no nulo.
+        for i in range(1, number_of_inputs + 1):
+            if kwargs.get(f"input_{i}") is not None:
+                return (self._convert(kwargs.get(f"valor_{i}", ""), tipo_valor),)
+        # 3) Sin conexiones: vacío del tipo elegido.
+        return (self._convert("", tipo_valor),)
+
+    @classmethod
+    def IS_CHANGED(cls, number_of_inputs, tipo_valor="texto", **kwargs):
+        return (
+            tipo_valor,
+            *[kwargs.get(f"bypass_{i}") for i in range(1, 51)],
+            *[kwargs.get(f"valor_{i}") for i in range(1, 51)],
+        )
 
 
 class FilePickerMika:
@@ -3038,6 +3108,179 @@ class TagIfMika:
         return tuple(outputs + [combined])
 
 
+class TagAddIfMika:
+    """
+    Tag Add If-Mika: detecta tags o palabras en el prompt y, solo si las
+    encuentra, agrega al final los tags escritos a mano. Nunca elimina ni
+    reordena el prompt: únicamente suma texto.
+
+    - detectar/agregar: listas separadas por coma o salto de línea.
+    - coincidencia: "tag" (exacto), "palabra" (dentro de un tag) o "ambas".
+    - disparo: "alguna" o "todas" las entradas de detectar.
+    - evitar_duplicados: no repite un tag ya presente (sin distinguir
+      mayúsculas, guiones ni espacios).
+    """
+
+    @staticmethod
+    def _scalar(value, default=None):
+        if isinstance(value, (list, tuple)):
+            return value[0] if len(value) > 0 else default
+        return value if value is not None else default
+
+    @staticmethod
+    def _split_entries(text):
+        """Separa por coma o salto de línea respetando paréntesis y escapes."""
+        entries = []
+        current = ''
+        depth = 0
+        escaped = False
+
+        for char in text:
+            if escaped:
+                current += char
+                escaped = False
+            elif char == '\\':
+                current += char
+                escaped = True
+            elif char == '(':
+                depth += 1
+                current += char
+            elif char == ')' and depth > 0:
+                depth -= 1
+                current += char
+            elif char in ',\n\r' and depth == 0:
+                if current.strip():
+                    entries.append(current.strip())
+                current = ''
+            else:
+                current += char
+
+        if current.strip():
+            entries.append(current.strip())
+
+        return entries
+
+    @staticmethod
+    def _norm(text, case_sensitive=False):
+        """Base del tag sin peso, con espacios/guiones como `_`."""
+        parsed = _parse_smart_tag(str(text), case_sensitive)
+        if parsed is None:
+            return ''
+        return re.sub(r"\s+", "_", parsed['base'])
+
+    @staticmethod
+    def _detect_hit(tag_base, term, mode, case_sensitive=False):
+        if mode in ("tag", "ambas") and tag_base == term:
+            return True
+
+        if mode in ("palabra", "ambas") and term:
+            flags = 0 if case_sensitive else re.IGNORECASE
+            pattern = r"(?:^|_)" + re.escape(term) + r"(?:_|$)"
+            return re.search(pattern, tag_base, flags) is not None
+
+        return False
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {
+                    "multiline": True, "default": "", "forceInput": True,
+                }),
+                "detectar": ("STRING", {"multiline": True, "default": ""}),
+                "agregar": ("STRING", {"multiline": True, "default": ""}),
+            },
+            "optional": {
+                "coincidencia": (
+                    ["tag", "palabra", "ambas"], {"default": "ambas"}),
+                "disparo": (["alguna", "todas"], {"default": "alguna"}),
+                "case_sensitive": ("BOOLEAN", {"default": False}),
+                "evitar_duplicados": ("BOOLEAN", {"default": True}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("prompt", "agregado", "detectado")
+    FUNCTION = "doit"
+    CATEGORY = "Mika Utilidades/tags"
+
+    def doit(self, prompt="", detectar="", agregar="", coincidencia="ambas",
+             disparo="alguna", case_sensitive=False, evitar_duplicados=True):
+        prompt = str(self._scalar(prompt, ""))
+        detectar = str(self._scalar(detectar, ""))
+        agregar = str(self._scalar(agregar, ""))
+
+        coincidencia = str(self._scalar(coincidencia, "ambas")).lower()
+        if coincidencia not in ("tag", "palabra", "ambas"):
+            coincidencia = "ambas"
+
+        disparo = str(self._scalar(disparo, "alguna")).lower()
+        if disparo not in ("alguna", "todas"):
+            disparo = "alguna"
+
+        case_sensitive = _mika_coerce_bool(
+            self._scalar(case_sensitive, False), False)
+        evitar_duplicados = _mika_coerce_bool(
+            self._scalar(evitar_duplicados, True), True)
+
+        detect_entries = self._split_entries(detectar)
+        add_entries = self._split_entries(agregar)
+
+        if not detect_entries or not prompt.strip():
+            return (prompt, "", "")
+
+        prompt_bases = []
+        for tag in _parse_prompt(prompt, case_sensitive):
+            base = re.sub(r"\s+", "_", tag['base'])
+            if base:
+                prompt_bases.append(base)
+
+        matched = []
+        detect_terms = []
+        for entry in detect_entries:
+            term = self._norm(entry, case_sensitive)
+            if not term:
+                continue
+            detect_terms.append(entry)
+            if any(
+                self._detect_hit(base, term, coincidencia, case_sensitive)
+                for base in prompt_bases
+            ):
+                matched.append(entry)
+
+        matched_str = ", ".join(matched)
+
+        if disparo == "todas":
+            active = bool(detect_terms) and len(matched) == len(detect_terms)
+        else:
+            active = bool(matched)
+
+        if not active:
+            return (prompt, "", matched_str)
+
+        if not add_entries:
+            return (prompt, "", matched_str)
+
+        existing = set(prompt_bases)
+        added = []
+        for entry in add_entries:
+            key = self._norm(entry, False)
+            if not key:
+                continue
+            if evitar_duplicados and key in existing:
+                continue
+            added.append(entry)
+            existing.add(key)
+
+        if not added:
+            return (prompt, "", matched_str)
+
+        head = re.sub(r"[,\s]*$", "", prompt.rstrip())
+        result = (head + ", " + ", ".join(added)) if head else ", ".join(added)
+
+        return (result, ", ".join(added), matched_str)
+
+
 class TagRemoverMika:
     """
     Tag Remover-Mika: remueve tags de un prompt usando el algoritmo simple
@@ -4733,6 +4976,10 @@ _MIKA_TANGENT_PRESETS = {
     # pivote 1 centrado (0.50), pivote 2 en 0.38 para la cola de refino y
     # extremos en ruido puro.
     "Fav AniV1": dict(zip(_MIKA_TANGENT_KEYS, (1.0, 0.45, 0.0, 0.50, 0.38, 0.15, 0.12))),
+    # Segundo preset del usuario para anima-aesthetic v1.0: meseta media algo
+    # mas alta que "Fav AniV1" (0.50), pivotes escalonados (0.55 / 0.40) y la
+    # misma cola de refino (0.15 / 0.12).
+    "Fav2 AniV1": dict(zip(_MIKA_TANGENT_KEYS, (1.0, 0.50, 0.0, 0.55, 0.40, 0.15, 0.12))),
 }
 _MIKA_TANGENT_PRESET_NAMES = list(_MIKA_TANGENT_PRESETS)
 
@@ -9885,6 +10132,7 @@ NODE_CLASS_MAPPINGS = {
     "FilePickerMika": FilePickerMika,
     "SwitchMika": SwitchMika,
     "SwitchBypassMika": SwitchBypassMika,
+    "SwitchValueMika": SwitchValueMika,
     "TextAffixMika": TextAffixMika,
     "ScoreListExtendable": ScoreListExtendable,
     "ExcelMika": ExcelMika,
@@ -9900,6 +10148,7 @@ NODE_CLASS_MAPPINGS = {
     "LoadImageMika": LoadImageMika,
     "SmartTagFilterMika": SmartTagFilterMika,
     "TagIfMika": TagIfMika,
+    "TagAddIfMika": TagAddIfMika,
     "TagRemoverMika": TagRemoverMika,
     "TagEnchantMika": TagEnchantMika,
     "TagSwapListMika": TagSwapListMika,
@@ -9974,6 +10223,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FilePickerMika": "File Picker-Mika",
     "SwitchMika": "Switch-Mika",
     "SwitchBypassMika": "Switch Bypass-Mika",
+    "SwitchValueMika": "Switch Value-Mika",
     "TextAffixMika": "Text Affix-Mika",
     "ScoreListExtendable": "Score List",
     "ExcelMika": "Excel-Mika",
@@ -9989,6 +10239,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "LoadImageMika": "Load Image Path-Mika",
     "SmartTagFilterMika": "Smart Tag Filter-Mika",
     "TagIfMika": "Tag If-Mika",
+    "TagAddIfMika": "Tag Add If-Mika",
     "TagRemoverMika": "Tag Remover-Mika",
     "TagEnchantMika": "Tag Enchant-Mika",
     "TagSwapListMika": "Tag Swap List-Mika",

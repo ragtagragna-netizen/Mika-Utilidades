@@ -127,6 +127,9 @@ const PRESETS = {
   // Preset del usuario para anima-aesthetic v1.0: mas meseta, pivot 1
   // centrado y pivote 2 en 0.38 para la cola de refino.
   "Fav AniV1": { start: 1.00, middle: 0.45, end: 0.00, pivot_1: 0.50, pivot_2: 0.38, slope_1: 0.15, slope_2: 0.12 },
+  // Segundo preset del usuario para anima-aesthetic v1.0: meseta media algo
+  // mas alta que "Fav AniV1" y pivotes escalonados (0.55 / 0.40).
+  "Fav2 AniV1": { start: 1.00, middle: 0.50, end: 0.00, pivot_1: 0.55, pivot_2: 0.40, slope_1: 0.15, slope_2: 0.12 },
 };
 
 function widgetNamed(node, name) {
