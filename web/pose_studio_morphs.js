@@ -31,12 +31,30 @@ const smoothstep = (d) => {
 
 const segmentLengthFactor = (value) => 1 + ((value ?? 0.5) - 0.5) * 1.1;
 const NEIGHBOR_CACHE = new WeakMap();
-// Último target de muslo ya suavizado, por pack. Al mover un slider que no
-// cambia la geometría del muslo (cadera, cintura, pecho, glúteos...) el target
-// crudo sale idéntico, así que se reutiliza el suavizado en lugar de repetir
-// las pasadas en cada frame. En presets (muslo ≠ 0.5) ese ahorro es lo que
-// mantiene los deslizadores fluidos.
-const THIGH_SMOOTH_CACHE = new WeakMap();
+// Targets ya suavizados, por pack y por clave. Al mover un slider que no
+// cambia ese target (cadera, cintura, pecho, glúteos...) el target crudo sale
+// idéntico, así que se reutiliza el suavizado en lugar de repetir las pasadas
+// en cada frame.
+const SMOOTH_CACHE = new WeakMap();
+// Campo de firmeza (160 pasadas de difusión) y relleno de redondez (decenas de
+// pasadas más). Ambos dependen de la malla nativa y no del valor del slider:
+// se calculan una vez y se reutilizan mientras el cuerpo no cambie.
+const FIRMNESS_FIELD_CACHE = new WeakMap();
+// Partes del relleno de redondez que solo dependen de la malla (área/máscara)
+// o de los vértices antes de aplicar la redondez (normales y rejilla).
+const CUP_AREA_CACHE = new WeakMap();
+const CUP_NORMAL_CACHE = new WeakMap();
+const CUP_GRID_CACHE = new WeakMap();
+const CUP_SMOOTH_AREA_CACHE = new WeakMap();
+// Buffers de trabajo reutilizados por pack para no asignar y liberar varios
+// MB en cada frame mientras se arrastra un slider.
+const REST_CACHE = new WeakMap();
+const SMOOTH_SCRATCH = new WeakMap();
+const sameFloats = (a, b) => {
+	if (!a || !b || a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+	return true;
+};
 
 function meshNeighbors(pack, staticData, count) {
 	const indexLength = staticData.indices.length;
@@ -96,13 +114,33 @@ export function adjustLimbLengthBonePositions(bonePositions, boneNames, localDef
 
 export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	const verts = solved.vertices;
-	const rest = new Float32Array(verts);
+	let rest = REST_CACHE.get(pack);
+	if (!rest || rest.length !== verts.length) {
+		rest = new Float32Array(verts.length);
+		REST_CACHE.set(pack, rest);
+	}
+	rest.set(verts);
 	const count = verts.length / 3;
 	const skin = staticData.skinIndices;
 	const weights = staticData.skinWeights;
 	const names = pack.bones.map((b) => b.name);
 	const bonePos = solved.bonePositions;
 	const byName = new Map(names.map((n, i) => [i, n]));
+	// Pertenencia por hueso precalculada: el bucle por vértice comprobaba
+	// `C.x.includes(nombre)` cuatro veces por vértice y era uno de los puntos
+	// calientes al arrastrar un slider.
+	const boneFlags = (list) => {
+		const flags = new Uint8Array(names.length);
+		const wanted = new Set(list);
+		for (let b = 0; b < names.length; b++) if (wanted.has(names[b])) flags[b] = 1;
+		return flags;
+	};
+	const F_WAIST = boneFlags(C.waist);
+	const F_STOMACH = boneFlags(C.stomach);
+	const F_ARM = boneFlags(C.arm);
+	const F_THIGH = boneFlags(C.thigh);
+	const F_CALF = boneFlags(C.calf);
+	const F_GLUTES = boneFlags(C.glutes);
 	const boneSet = (prefixes) => new Set(
 		names.filter((n) => prefixes.some((p) => n.startsWith(p))));
 	// Incluye TODOS los huesos del miembro (dedos, pie, ball): si el peso de
@@ -175,13 +213,63 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	// Anchura global: mismo rango y neutral que altura, sin morph nativo.
 	const fWidth = 1 + ((d.width ?? 0.5) - 0.5) * 0.45;
 
-	// Eje de cada hueso (cabeza -> cola) en espacio de malla.
-	const axis = (index) => {
-		const o = index * 6;
-		return {
+	// Eje de cada hueso (cabeza -> cola) en espacio de malla. Se calcula una
+	// vez por rebuild; antes se creaba un objeto nuevo por vértice y hueso.
+	const AXES = new Array(names.length);
+	for (let b = 0; b < names.length; b++) {
+		const o = b * 6;
+		AXES[b] = {
 			hx: bonePos[o], hy: bonePos[o + 1], hz: bonePos[o + 2],
 			tx: bonePos[o + 3], ty: bonePos[o + 4], tz: bonePos[o + 5],
 		};
+	}
+	const boneIndex = (name) => names.indexOf(name);
+	const upperarmIdxL = boneIndex("upperarm_l"), upperarmIdxR = boneIndex("upperarm_r");
+	const thighIdxL = boneIndex("thigh_l"), thighIdxR = boneIndex("thigh_r");
+	const calfIdxL = boneIndex("calf_l"), calfIdxR = boneIndex("calf_r");
+	const handIdxL = boneIndex("hand_l"), handIdxR = boneIndex("hand_r");
+	const footIdxL = boneIndex("foot_l"), footIdxR = boneIndex("foot_r");
+	const handFootTargets = [
+		["handSize", fHand, HAND_SET, handIdxL, handIdxR],
+		["footSize", fFoot, FOOT_SET, footIdxL, footIdxR],
+	];
+	// Constantes que antes se recalculaban en cada vértice.
+	const bellyF = fStomach * (1 + ((d.weight ?? 0.5) - 0.5) * 0.5);
+	const bellyY = minY + 0.6 * span;
+	const bellyZ = 0.055 * span;
+	const gluteWiden = 1 + (fGlute - 1) * 0.3;
+	const stretchLimb = (target, idx, factor, limbBones, x, y, z, i, o) => {
+		if (Math.abs(factor - 1) < 0.001 || idx < 0) return;
+		const a = AXES[idx];
+		let dx = a.tx - a.hx, dy = a.ty - a.hy, dz = a.tz - a.hz;
+		const len = Math.hypot(dx, dy, dz) || 1;
+		dx /= len; dy /= len; dz /= len;
+		const along = (x - a.hx) * dx + (y - a.hy) * dy + (z - a.hz) * dz;
+		if (along <= 0) return;
+		let wLimb = 0;
+		for (let k = 0; k < 4; k++) {
+			if (limbBones.has(byName.get(skin[o + k]))) wLimb += weights[o + k];
+		}
+		if (wLimb < 0.01) return;
+		const ease = smooth(Math.min(1, along / (0.06 * span)));
+		const f = (factor - 1) * along * wLimb * ease;
+		delta(target, i, dx * f, dy * f, dz * f);
+	};
+	const stretchSegment = (target, idx, factor, chain, x, y, z, i, o) => {
+		if (Math.abs(factor - 1) < 0.001 || idx < 0) return;
+		const a = AXES[idx];
+		let dx = a.tx - a.hx, dy = a.ty - a.hy, dz = a.tz - a.hz;
+		const len = Math.hypot(dx, dy, dz) || 1;
+		dx /= len; dy /= len; dz /= len;
+		const along = (x - a.hx) * dx + (y - a.hy) * dy + (z - a.hz) * dz;
+		if (along <= 0) return;
+		let chainWeight = 0;
+		for (let k = 0; k < 4; k++) {
+			if (chain.has(byName.get(skin[o + k]))) chainWeight += weights[o + k];
+		}
+		if (chainWeight < 0.01) return;
+		const amount = (factor - 1) * Math.min(along, len) * chainWeight;
+		delta(target, i, dx * amount, dy * amount, dz * amount);
 	};
 	for (let v = 0; v < count; v++) {
 		const i = v * 3;
@@ -197,7 +285,7 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			const name = byName.get(skin[o + k]);
 			if (!name) continue;
 
-			if (fWaist !== 1 && C.waist.includes(name) && t > 0.52 && t < 0.76) {
+			if (fWaist !== 1 && F_WAIST[skin[o + k]] && t > 0.52 && t < 0.76) {
 				const fall = smooth((Math.abs(t - 0.65) - 0.03) / 0.09) * w;
 				delta("waist", i, x * (fWaist - 1) * fall, 0, z * (fWaist - 1) * fall);
 			}
@@ -205,18 +293,15 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			// Vientre / peso: volumen elipsoidal redondeado desde las costillas
 			// hasta el pubis, con el frente como eje principal (guías de
 			// aumento de peso). El peso nativo también engorda el vientre.
-			const bellyF = fStomach * (1 + ((d.weight ?? 0.5) - 0.5) * 0.5);
-			if (C.stomach.includes(name) && t > 0.45 && t < 0.78 && bellyF !== 1) {
-				const by = minY + 0.6 * span;
-				const bz = 0.055 * span;
+			if (F_STOMACH[skin[o + k]] && t > 0.45 && t < 0.78 && bellyF !== 1) {
 				const dx = x / (0.09 * span);
-				const dy = (y - by) / (0.14 * span);
-				const dz = (z - bz) / (0.11 * span);
+				const dy = (y - bellyY) / (0.14 * span);
+				const dz = (z - bellyZ) / (0.11 * span);
 				const fall = Math.exp(-(dx * dx + dy * dy + dz * dz) * 1.1) * w;
 				delta("stomach", i,
 					x * (bellyF - 1) * 0.7 * fall,
-					(y - by) * (bellyF - 1) * 0.25 * fall,
-					(z - bz) * (bellyF - 1) * 0.8 * fall);
+					(y - bellyY) * (bellyF - 1) * 0.25 * fall,
+					(z - bellyZ) * (bellyF - 1) * 0.8 * fall);
 			}
 
 			if (fPubis !== 1 && name === "pelvis" && z > 0 && t > 0.49 && t < 0.57) {
@@ -224,8 +309,8 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				delta("pubis", i, x * (fPubis - 1) * fall, 0, z * (fPubis - 1) * fall);
 			}
 
-			if (C.arm.includes(name) && fArm !== 1) {
-				const a = axis(skin[o + k]);
+			if (F_ARM[skin[o + k]] && fArm !== 1) {
+				const a = AXES[skin[o + k]];
 				let dx = a.tx - a.hx;
 				let dy = a.ty - a.hy;
 				let dz = a.tz - a.hz;
@@ -239,8 +324,8 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				delta("arm", i, rx * (fArm - 1) * w, ry * (fArm - 1) * w, rz * (fArm - 1) * w);
 			}
 
-			if (C.thigh.includes(name) && fThigh !== 1) {
-				const a = axis(skin[o + k]);
+			if (F_THIGH[skin[o + k]] && fThigh !== 1) {
+				const a = AXES[skin[o + k]];
 				let dx = a.tx - a.hx, dy = a.ty - a.hy, dz = a.tz - a.hz;
 				const len = Math.hypot(dx, dy, dz) || 1;
 				dx /= len; dy /= len; dz /= len;
@@ -284,8 +369,8 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				}
 			}
 
-			if (C.calf.includes(name) && fCalf !== 1) {
-				const a = axis(skin[o + k]);
+			if (F_CALF[skin[o + k]] && fCalf !== 1) {
+				const a = AXES[skin[o + k]];
 				let dx = a.tx - a.hx, dy = a.ty - a.hy, dz = a.tz - a.hz;
 				const len = Math.hypot(dx, dy, dz) || 1;
 				dx /= len; dy /= len; dz /= len;
@@ -300,64 +385,25 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 
 		// Largo de miembros: estiramiento desde el hombro / la cadera a lo
 		// largo del eje del hueso raíz de CADA miembro (target, no huesos).
+		const leftSide = x >= 0;
 		if (fArmLen !== 1) {
-			const limbSide = x >= 0 ? "l" : "r";
-			const stretchLimb = (target, rootPrefix, factor, boneSetForLimb) => {
-				if (Math.abs(factor - 1) < 0.001) return;
-				const idx = names.indexOf(rootPrefix + limbSide);
-				if (idx < 0) return;
-				const a = axis(idx);
-				let dx = a.tx - a.hx, dy = a.ty - a.hy, dz = a.tz - a.hz;
-				const len = Math.hypot(dx, dy, dz) || 1;
-				dx /= len; dy /= len; dz /= len;
-				const along = (x - a.hx) * dx + (y - a.hy) * dy + (z - a.hz) * dz;
-				if (along <= 0) return;
-				// Peso total del miembro: dedos y pie incluidos. Así la mano y
-				// el empeine estiran igual que el antebrazo o la pantorrilla.
-				let wLimb = 0;
-				for (let k = 0; k < 4; k++) {
-					if (boneSetForLimb.has(byName.get(skin[o + k]))) {
-						wLimb += weights[o + k];
-					}
-				}
-				if (wLimb < 0.01) return;
-				const ease = smooth(Math.min(1, along / (0.06 * span)));
-				const f = (factor - 1) * along * wLimb * ease;
-				delta(target, i, dx * f, dy * f, dz * f);
-			};
-			stretchLimb("armLength", "upperarm_", fArmLen, ARM_SET);
+			stretchLimb("armLength", leftSide ? upperarmIdxL : upperarmIdxR,
+				fArmLen, ARM_SET, x, y, z, i, o);
 		}
 
 		// Largo por tramo: dentro del hueso el desplazamiento crece desde su
 		// cabeza; a partir de la articulación se limita a su longitud, así los
 		// tramos descendientes se trasladan rígidamente y no se despegan.
-		const stretchSegment = (target, rootName, factor, chain) => {
-			if (Math.abs(factor - 1) < 0.001) return;
-			const side = x >= 0 ? "l" : "r";
-			const idx = names.indexOf(rootName + side);
-			if (idx < 0) return;
-			const a = axis(idx);
-			let dx = a.tx - a.hx, dy = a.ty - a.hy, dz = a.tz - a.hz;
-			const len = Math.hypot(dx, dy, dz) || 1;
-			dx /= len; dy /= len; dz /= len;
-			const along = (x - a.hx) * dx + (y - a.hy) * dy + (z - a.hz) * dz;
-			if (along <= 0) return;
-			let chainWeight = 0;
-			for (let k = 0; k < 4; k++) {
-				if (chain.has(byName.get(skin[o + k]))) chainWeight += weights[o + k];
-			}
-			if (chainWeight < 0.01) return;
-			const amount = (factor - 1) * Math.min(along, len) * chainWeight;
-			delta(target, i, dx * amount, dy * amount, dz * amount);
-		};
 		// El largo general recorre los mismos dos segmentos que los sliders
 		// individuales: cada articulación recibe el delta completo del tramo anterior.
+		const thighIdx = leftSide ? thighIdxL : thighIdxR;
+		const calfIdx = leftSide ? calfIdxL : calfIdxR;
 		if (fLegLen !== 1) {
-			stretchSegment("legLength", "thigh_", fLegLen, THIGH_CHAIN_SET);
-			stretchSegment("legLength", "calf_", fLegLen, CALF_CHAIN_SET);
+			stretchSegment("legLength", thighIdx, fLegLen, THIGH_CHAIN_SET, x, y, z, i, o);
+			stretchSegment("legLength", calfIdx, fLegLen, CALF_CHAIN_SET, x, y, z, i, o);
 		}
-		stretchSegment("thighLength", "thigh_", fThighLen, THIGH_CHAIN_SET);
-		stretchSegment("calfLength", "calf_", fCalfLen, CALF_CHAIN_SET);
+		stretchSegment("thighLength", thighIdx, fThighLen, THIGH_CHAIN_SET, x, y, z, i, o);
+		stretchSegment("calfLength", calfIdx, fCalfLen, CALF_CHAIN_SET, x, y, z, i, o);
 
 		// Glúteos: dos lóbulos redondeados en lugar de una banda plana. Cada
 		// mejilla crece desde su propio centro (eje Z hacia atrás, algo de X y
@@ -367,7 +413,7 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			z < -0.01 && t > 0.42 && t < 0.63) {
 			let wg = 0;
 			for (let k = 0; k < 4; k++) {
-				if (C.glutes.includes(byName.get(skin[o + k]))) wg += weights[o + k];
+				if (F_GLUTES[skin[o + k]]) wg += weights[o + k];
 			}
 			if (wg > 0.01) {
 				const cx = (x >= 0 ? 1 : -1) * gluteX;
@@ -375,15 +421,14 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				const dy = (y - gluteY) / (0.095 * span);
 				const dz = (z - gluteZ) / (0.085 * span);
 				const r2 = dx * dx + dy * dy + dz * dz;
-				const widen = 1 + (fGlute - 1) * 0.3;
 				const cleft = Math.min(1, Math.abs(x) / (0.022 * span));
-				const fall = Math.exp(-r2 * 1.2 / (widen * widen)) * cleft * wg;
+				const fall = Math.exp(-r2 * 1.2 / (gluteWiden * gluteWiden)) * cleft * wg;
 				// Proyección radial acotada: la mejilla crece hacia atrás (−Z) con
 				// una cota y acompaña en X e Y, de modo que el lóbulo nace redondeado
 				// y muere suave en la espalda y la cadera en vez de una aleta.
 				const zu = Math.max(0, Math.min(1, (z - (gluteZ - 0.08 * span)) / (0.16 * span)));
 				const backRamp = 1 - zu * zu * (3 - 2 * zu);
-				const projectionFall = Math.exp(-(dx * dx + dy * dy) * 1.2 / (widen * widen))
+				const projectionFall = Math.exp(-(dx * dx + dy * dy) * 1.2 / (gluteWiden * gluteWiden))
 					* cleft * backRamp * wg;
 				delta("glutes", i,
 					(x - cx) * 0.10 * (fGlute - 1) * fall,
@@ -400,20 +445,20 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 		// Tamaño de manos y pies: escalado radial desde la muñeca / el tobillo.
 		// Se cuentan todos los huesos de la parte (dedos incluidos) para que
 		// no queden despegados del resto de la mano.
-		for (const [target, factor, set, root] of [
-			["handSize", fHand, HAND_SET, "hand_"],
-			["footSize", fFoot, FOOT_SET, "foot_"],
-		]) {
+		for (let hf = 0; hf < handFootTargets.length; hf++) {
+			const entry = handFootTargets[hf];
+			const factor = entry[1];
 			if (factor === 1) continue;
+			const set = entry[2];
 			let wPart = 0;
 			for (let k = 0; k < 4; k++) {
 				if (set.has(byName.get(skin[o + k]))) wPart += weights[o + k];
 			}
 			if (wPart < 0.01) continue;
-			const idx = names.indexOf(root + (x >= 0 ? "l" : "r"));
+			const idx = leftSide ? entry[3] : entry[4];
 			if (idx < 0) continue;
-			const a = axis(idx);
-			delta(target, i,
+			const a = AXES[idx];
+			delta(entry[0], i,
 				(x - a.hx) * (factor - 1) * wPart,
 				(y - a.hy) * (factor - 1) * wPart,
 				(z - a.hz) * (factor - 1) * wPart);
@@ -510,7 +555,7 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				const ns = neighbors[v];
 				if (!ns.length) continue;
 				let sum = 0;
-				for (const n of ns) sum += copy[n];
+				for (let k = 0; k < ns.length; k++) sum += copy[ns[k]];
 				field[v] = copy[v] * 0.5 + (sum / ns.length) * 0.5;
 			}
 		}
@@ -704,79 +749,106 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			// antes de aplicarlo. Sin esto, en el borde alto de la copa el
 			// desplazamiento caía de golpe a cero y el pecho terminaba en un
 			// escalón recto; difundido, la mama se une al pecho en pendiente.
-			const rArea = new Uint8Array(count);
-			for (let v = 0; v < count; v++) rArea[v] = cupField[v] > 0.004 ? 1 : 0;
-			const rRings = 10;
-			for (let ring = 0; ring < rRings; ring++) {
-				const copy = new Uint8Array(rArea);
-				for (let v = 0; v < count; v++) {
-					if (copy[v]) continue;
-					const ns = neighbors[v];
-					for (let k = 0; k < ns.length; k++) {
-						if (copy[ns[k]]) { rArea[v] = 1; break; }
+			// rArea y cupMask dependen solo de cupField: al arrastrar la
+			// redondez no cambian, así que se calculan una vez por cuerpo.
+			let rArea, cupMask;
+			const areaCached = CUP_AREA_CACHE.get(pack);
+			if (areaCached && sameFloats(areaCached.cupField, cupField)) {
+				rArea = areaCached.rArea;
+				cupMask = areaCached.cupMask;
+			} else {
+				rArea = new Uint8Array(count);
+				for (let v = 0; v < count; v++) rArea[v] = cupField[v] > 0.004 ? 1 : 0;
+				const rRings = 10;
+				const ringCopy = new Uint8Array(count);
+				for (let ring = 0; ring < rRings; ring++) {
+					ringCopy.set(rArea);
+					for (let v = 0; v < count; v++) {
+						if (ringCopy[v]) continue;
+						const ns = neighbors[v];
+						for (let k = 0; k < ns.length; k++) {
+							if (ringCopy[ns[k]]) { rArea[v] = 1; break; }
+						}
 					}
 				}
+				// Máscara suave de la copa: la región nativa termina en un borde
+				// duro y el relleno cortaba ahí en ángulo. Difundida, el relleno se
+				// apaga en pendiente dentro de la propia mama.
+				cupMask = new Float32Array(count);
+				for (let v = 0; v < count; v++) cupMask[v] = cupField[v] > 0.01 ? 1 : 0;
+				const mPass = 40;
+				const maskCopy = new Float32Array(count);
+				for (let pass = 0; pass < mPass; pass++) {
+					maskCopy.set(cupMask);
+					for (let v = 0; v < count; v++) {
+						if (!rArea[v]) continue;
+						const ns = neighbors[v];
+						if (!ns.length) continue;
+						const inv = 1 / ns.length;
+						let sum = 0;
+						for (let k = 0; k < ns.length; k++) sum += maskCopy[ns[k]];
+						cupMask[v] = maskCopy[v] * 0.5 + sum * inv * 0.5;
+					}
+				}
+				CUP_AREA_CACHE.set(pack, {
+					cupField: new Float32Array(cupField), rArea, cupMask,
+				});
 			}
 			const rDisp = new Float32Array(count * 3);
-			// Máscara suave de la copa: la región nativa termina en un borde
-			// duro y el relleno cortaba ahí en ángulo. Difundida, el relleno se
-			// apaga en pendiente dentro de la propia mama.
-			const cupMask = new Float32Array(count);
-			for (let v = 0; v < count; v++) cupMask[v] = cupField[v] > 0.01 ? 1 : 0;
-			const mPass = 40;
-			for (let pass = 0; pass < mPass; pass++) {
-				const copy = new Float32Array(cupMask);
-				for (let v = 0; v < count; v++) {
-					if (!rArea[v]) continue;
-					const ns = neighbors[v];
-					if (!ns.length) continue;
-					const inv = 1 / ns.length;
-					let sum = 0;
-					for (let k = 0; k < ns.length; k++) sum += copy[ns[k]];
-					cupMask[v] = copy[v] * 0.5 + sum * inv * 0.5;
-				}
-			}
 			// Normales de la malla (ponderadas por área). El relleno debe
 			// empujar solo la cara que mira al frente: el socavón bajo la mama
 			// está a la misma altura pero detrás y mirando hacia abajo, y si
 			// también se empuja, el voladizo se convierte en una pared y el
 			// pliegue se parte en dos (150° de diedro).
-			const tri = staticData.indices;
-			const vn = new Float32Array(count * 3);
-			for (let t = 0; t < tri.length; t += 3) {
-				const a = tri[t] * 3, b = tri[t + 1] * 3, c = tri[t + 2] * 3;
-				const abx = verts[b] - verts[a], aby = verts[b + 1] - verts[a + 1], abz = verts[b + 2] - verts[a + 2];
-				const acx = verts[c] - verts[a], acy = verts[c + 1] - verts[a + 1], acz = verts[c + 2] - verts[a + 2];
-				const nx = aby * acz - abz * acy;
-				const ny = abz * acx - abx * acz;
-				const nzc = abx * acy - aby * acx;
-				vn[a] += nx; vn[a + 1] += ny; vn[a + 2] += nzc;
-				vn[b] += nx; vn[b + 1] += ny; vn[b + 2] += nzc;
-				vn[c] += nx; vn[c + 1] += ny; vn[c + 2] += nzc;
-			}
-			// Las normales se suavizan sobre la malla antes de usarlas: en el
-			// pliegue la normal salta de "frontal" a "socavón" entre dos
-			// vértices y el peso caía de 1 a 0 en una arista. Suavizada, la
-			// transición ocupa varias aristas y el triángulo no se voltea.
-			for (let v = 0; v < count; v++) {
-				const i = v * 3;
-				const l = Math.hypot(vn[i], vn[i + 1], vn[i + 2]);
-				if (l > 1e-12) { vn[i] /= l; vn[i + 1] /= l; vn[i + 2] /= l; }
-			}
-			const nPass = 40;
-			for (let pass = 0; pass < nPass; pass++) {
-				const copy = new Float32Array(vn);
+			// Las normales se calculan con los vértices de antes de la
+			// redondez: al arrastrar ese slider no cambian y se reutilizan.
+			let vn;
+			const normalCached = CUP_NORMAL_CACHE.get(pack);
+			if (normalCached && sameFloats(normalCached.verts, verts) &&
+				sameFloats(normalCached.cupField, cupField)) {
+				vn = normalCached.vn;
+			} else {
+				const tri = staticData.indices;
+				vn = new Float32Array(count * 3);
+				for (let t = 0; t < tri.length; t += 3) {
+					const a = tri[t] * 3, b = tri[t + 1] * 3, c = tri[t + 2] * 3;
+					const abx = verts[b] - verts[a], aby = verts[b + 1] - verts[a + 1], abz = verts[b + 2] - verts[a + 2];
+					const acx = verts[c] - verts[a], acy = verts[c + 1] - verts[a + 1], acz = verts[c + 2] - verts[a + 2];
+					const nx = aby * acz - abz * acy;
+					const ny = abz * acx - abx * acz;
+					const nzc = abx * acy - aby * acx;
+					vn[a] += nx; vn[a + 1] += ny; vn[a + 2] += nzc;
+					vn[b] += nx; vn[b + 1] += ny; vn[b + 2] += nzc;
+					vn[c] += nx; vn[c + 1] += ny; vn[c + 2] += nzc;
+				}
+				// Las normales se suavizan sobre la malla antes de usarlas: en el
+				// pliegue la normal salta de "frontal" a "socavón" entre dos
+				// vértices y el peso caía de 1 a 0 en una arista. Suavizada, la
+				// transición ocupa varias aristas y el triángulo no se voltea.
 				for (let v = 0; v < count; v++) {
-					if (!rArea[v]) continue;
-					const ns = neighbors[v];
-					if (!ns.length) continue;
-					const inv = 1 / ns.length;
-					for (let a = 0; a < 3; a++) {
-						let sum = 0;
-						for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + a];
-						vn[v * 3 + a] = copy[v * 3 + a] * 0.5 + sum * inv * 0.5;
+					const i = v * 3;
+					const l = Math.hypot(vn[i], vn[i + 1], vn[i + 2]);
+					if (l > 1e-12) { vn[i] /= l; vn[i + 1] /= l; vn[i + 2] /= l; }
+				}
+				const nPass = 40;
+				const normalCopy = new Float32Array(count * 3);
+				for (let pass = 0; pass < nPass; pass++) {
+					normalCopy.set(vn);
+					for (let v = 0; v < count; v++) {
+						if (!rArea[v]) continue;
+						const ns = neighbors[v];
+						if (!ns.length) continue;
+						const inv = 1 / ns.length;
+						for (let a = 0; a < 3; a++) {
+							let sum = 0;
+							for (let k = 0; k < ns.length; k++) sum += normalCopy[ns[k] * 3 + a];
+							vn[v * 3 + a] = normalCopy[v * 3 + a] * 0.5 + sum * inv * 0.5;
+						}
 					}
 				}
+				CUP_NORMAL_CACHE.set(pack, {
+					verts: new Float32Array(verts), cupField: new Float32Array(cupField), vn,
+				});
 			}
 			const rlo = 0.55;
 			// Máximo de z por celda (x,y): la cara frontal de la mama es la que
@@ -786,13 +858,23 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			const cell = 0.10 * S;
 			const gx0 = -3 * S, gy0 = -0.5, gx1 = 3 * S, gy1 = 5 * S;
 			const gw = Math.ceil((gx1 - gx0) / cell), gh = Math.ceil((gy1 - gy0) / cell);
-			const gmax = new Float32Array(gw * gh).fill(-1e9);
-			for (let v = 0; v < count; v++) {
-				if (!usedVert[v] || cupField[v] <= 0.004) continue;
-				const gi = Math.min(gw - 1, Math.max(0, Math.floor((Math.abs(verts[v * 3]) - gx0) / cell)));
-				const gj = Math.min(gh - 1, Math.max(0, Math.floor((verts[v * 3 + 1] - gy0) / cell)));
-				const k = gi * gh + gj;
-				if (verts[v * 3 + 2] > gmax[k]) gmax[k] = verts[v * 3 + 2];
+			let gmax;
+			const gridCached = CUP_GRID_CACHE.get(pack);
+			if (gridCached && gridCached.S === S && sameFloats(gridCached.verts, verts) &&
+				sameFloats(gridCached.cupField, cupField)) {
+				gmax = gridCached.gmax;
+			} else {
+				gmax = new Float32Array(gw * gh).fill(-1e9);
+				for (let v = 0; v < count; v++) {
+					if (!usedVert[v] || cupField[v] <= 0.004) continue;
+					const gi = Math.min(gw - 1, Math.max(0, Math.floor((Math.abs(verts[v * 3]) - gx0) / cell)));
+					const gj = Math.min(gh - 1, Math.max(0, Math.floor((verts[v * 3 + 1] - gy0) / cell)));
+					const k = gi * gh + gj;
+					if (verts[v * 3 + 2] > gmax[k]) gmax[k] = verts[v * 3 + 2];
+				}
+				CUP_GRID_CACHE.set(pack, {
+					S, verts: new Float32Array(verts), cupField: new Float32Array(cupField), gmax,
+				});
 			}
 			// Relleno iterativo: cada ciclo empuja hacia la elipse, difunde el
 			// desplazamiento para repartirlo y lo aplica. Una sola pasada
@@ -805,6 +887,10 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			const rPass = 9;
 			const cycles = 3;
 			const softK = 0.02 * S;
+			// Buffers de difusión reutilizados en todos los ciclos: antes se
+			// creaba una copia completa por pasada (decenas de MB por frame).
+			const wCopy = new Float32Array(count);
+			const rCopy = new Float32Array(count * 3);
 			for (let cycle = 0; cycle < cycles; cycle++) {
 				wField.fill(0);
 				pushField.fill(0);
@@ -865,15 +951,15 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 					}
 				}
 				for (let pass = 0; pass < wPass; pass++) {
-					const copy = new Float32Array(wField);
+					wCopy.set(wField);
 					for (let v = 0; v < count; v++) {
 						if (!rArea[v]) continue;
 						const ns = neighbors[v];
 						if (!ns.length) continue;
 						const inv = 1 / ns.length;
 						let sum = 0;
-						for (let k = 0; k < ns.length; k++) sum += copy[ns[k]];
-						wField[v] = copy[v] * 0.5 + sum * inv * 0.5;
+						for (let k = 0; k < ns.length; k++) sum += wCopy[ns[k]];
+						wField[v] = wCopy[v] * 0.5 + sum * inv * 0.5;
 					}
 				}
 				rDisp.fill(0);
@@ -883,15 +969,15 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				// Se difunde el desplazamiento: así el relleno se reparte en
 				// pendiente sobre el pecho y el borde alto no termina en un escalón.
 				for (let pass = 0; pass < rPass; pass++) {
-					const copy = new Float32Array(rDisp);
+					rCopy.set(rDisp);
 					for (let v = 0; v < count; v++) {
 						if (!rArea[v]) continue;
 						const ns = neighbors[v];
 						if (!ns.length) continue;
 						const inv = 1 / ns.length;
 						let sum = 0;
-						for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + 2];
-						rDisp[v * 3 + 2] = copy[v * 3 + 2] * 0.5 + sum * inv * 0.5;
+						for (let k = 0; k < ns.length; k++) sum += rCopy[ns[k] * 3 + 2];
+						rDisp[v * 3 + 2] = rCopy[v * 3 + 2] * 0.5 + sum * inv * 0.5;
 					}
 				}
 				// La difusión reparte el relleno y puede pasar la punta aprobada.
@@ -920,36 +1006,37 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 		const firmShiftY = (firmDelta >= 0 ? 0.36 : 0.26) * firmDelta * firmScale * S;
 		const firmShiftZ = 0.12 * Math.abs(firmDelta) * firmScale * S;
 		if (Math.abs(firmShiftY) > 1e-6 || Math.abs(firmShiftZ) > 1e-6) {
-			const firmDisp = new Float32Array(count * 3);
-			for (let v = 0; v < count; v++) {
-				const k = smoothstep(cupField[v] / 0.45);
-				if (k <= 1e-5) continue;
-				firmDisp[v * 3 + 1] = firmShiftY * k;
-				firmDisp[v * 3 + 2] = firmShiftZ * k;
-			}
-			// Suavizado del campo (no de los vértices): reparte el
-			// estiramiento de la base en pendiente y elimina los pliegues del
-			// surco sin encoger el volumen. Es lineal en `firmDelta`, así que
-			// no hay salto al mover el slider desde el centro.
-			for (let pass = 0; pass < 160; pass++) {
-				const copy = new Float32Array(firmDisp);
-				for (let v = 0; v < count; v++) {
-					if (cupField[v] <= 0.02) continue;
-					const ns = neighbors[v];
-					if (!ns.length) continue;
-					const inv = 1 / ns.length;
-					for (let axis = 0; axis < 3; axis++) {
+			// El campo suavizado no depende del valor de firmeza: solo del
+			// campo de la copa. Se calcula una vez por cuerpo y luego se
+			// escala por `firmShiftY/Z`. Las 160 pasadas de difusión eran el
+			// mayor coste al arrastrar el slider de firmeza.
+			let firmCache = FIRMNESS_FIELD_CACHE.get(pack);
+			let unit;
+			if (firmCache && sameFloats(firmCache.cupField, cupField)) {
+				unit = firmCache.unit;
+			} else {
+				unit = new Float32Array(count);
+				for (let v = 0; v < count; v++) unit[v] = smoothstep(cupField[v] / 0.45);
+				const copy = new Float32Array(count);
+				for (let pass = 0; pass < 160; pass++) {
+					copy.set(unit);
+					for (let v = 0; v < count; v++) {
+						if (cupField[v] <= 0.02) continue;
+						const ns = neighbors[v];
+						if (!ns.length) continue;
 						let sum = 0;
-						for (const n of ns) sum += copy[n * 3 + axis];
-						firmDisp[v * 3 + axis] = copy[v * 3 + axis] * 0.45 + sum * inv * 0.55;
+						for (let k = 0; k < ns.length; k++) sum += copy[ns[k]];
+						unit[v] = copy[v] * 0.45 + (sum / ns.length) * 0.55;
 					}
 				}
+				firmCache = { cupField: new Float32Array(cupField), unit };
+				FIRMNESS_FIELD_CACHE.set(pack, firmCache);
 			}
 			for (let v = 0; v < count; v++) {
 				if (cupField[v] <= 1e-5) continue;
 				const i = v * 3;
-				verts[i + 1] += firmDisp[i + 1];
-				verts[i + 2] += firmDisp[i + 2];
+				verts[i + 1] += firmShiftY * unit[v];
+				verts[i + 2] += firmShiftZ * unit[v];
 			}
 		}
 		// Relajación suave de la copa y su borde. La malla del tórax es gruesa
@@ -957,22 +1044,33 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 		// pliegue interior (se ve como un hoyuelo). Se reparte la curva entre
 		// los vecinos: el volumen no cambia de forma apreciable y el pliegue
 		// queda continuo.
-		const smoothArea = new Uint8Array(count);
-		for (let v = 0; v < count; v++) smoothArea[v] = cupField[v] > 0.004 ? 1 : 0;
-		for (let ring = 0; ring < 3; ring++) {
-			const copy = new Uint8Array(smoothArea);
-			for (let v = 0; v < count; v++) {
-				if (copy[v]) continue;
-				const ns = neighbors[v];
-				for (let k = 0; k < ns.length; k++) {
-					if (copy[ns[k]]) { smoothArea[v] = 1; break; }
+		let smoothArea;
+		const smoothCached = CUP_SMOOTH_AREA_CACHE.get(pack);
+		if (smoothCached && sameFloats(smoothCached.cupField, cupField)) {
+			smoothArea = smoothCached.smoothArea;
+		} else {
+			smoothArea = new Uint8Array(count);
+			for (let v = 0; v < count; v++) smoothArea[v] = cupField[v] > 0.004 ? 1 : 0;
+			const ringCopy = new Uint8Array(count);
+			for (let ring = 0; ring < 3; ring++) {
+				ringCopy.set(smoothArea);
+				for (let v = 0; v < count; v++) {
+					if (ringCopy[v]) continue;
+					const ns = neighbors[v];
+					for (let k = 0; k < ns.length; k++) {
+						if (ringCopy[ns[k]]) { smoothArea[v] = 1; break; }
+					}
 				}
 			}
+			CUP_SMOOTH_AREA_CACHE.set(pack, {
+				cupField: new Float32Array(cupField), smoothArea,
+			});
 		}
 		// Relajación de la copa antes del relleno de redondez.
+		const relaxCopy = new Float32Array(verts.length);
 		const relaxPasses = 6;
 		for (let pass = 0; pass < relaxPasses; pass++) {
-			const copy = new Float32Array(verts);
+			relaxCopy.set(verts);
 			for (let v = 0; v < count; v++) {
 				if (!smoothArea[v]) continue;
 				const ns = neighbors[v];
@@ -980,8 +1078,8 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				const inv = 1 / ns.length;
 				for (let axis = 0; axis < 3; axis++) {
 					let sum = 0;
-					for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + axis];
-					verts[v * 3 + axis] = copy[v * 3 + axis] * 0.65 + sum * inv * 0.35;
+					for (let k = 0; k < ns.length; k++) sum += relaxCopy[ns[k] * 3 + axis];
+					verts[v * 3 + axis] = relaxCopy[v * 3 + axis] * 0.65 + sum * inv * 0.35;
 				}
 			}
 		}
@@ -993,7 +1091,7 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 		// se ejecutan, para no tocar la talla aprobada.
 		if (roundness > 1e-5) {
 			for (let pass = 0; pass < 6; pass++) {
-				const copy = new Float32Array(verts);
+				relaxCopy.set(verts);
 				for (let v = 0; v < count; v++) {
 					if (!smoothArea[v]) continue;
 					const ns = neighbors[v];
@@ -1001,8 +1099,8 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 					const inv = 1 / ns.length;
 					for (let axis = 0; axis < 3; axis++) {
 						let sum = 0;
-						for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + axis];
-						verts[v * 3 + axis] = copy[v * 3 + axis] * 0.75 + sum * inv * 0.25;
+						for (let k = 0; k < ns.length; k++) sum += relaxCopy[ns[k] * 3 + axis];
+						verts[v * 3 + axis] = relaxCopy[v * 3 + axis] * 0.75 + sum * inv * 0.25;
 					}
 				}
 			}
@@ -1097,7 +1195,11 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	// dos pases en XYZ de antes, así que el rebuild no se encarece.
 	const idx = staticData.indices;
 	const smoothTarget = (arr, passes = 2, axes = null) => {
-		const copy = new Float32Array(arr);
+		let copy = SMOOTH_SCRATCH.get(pack);
+		if (!copy || copy.length !== arr.length) {
+			copy = new Float32Array(arr.length);
+			SMOOTH_SCRATCH.set(pack, copy);
+		}
 		const first = axes ? axes[0] : 0;
 		const last = axes ? axes[axes.length - 1] : 2;
 		for (let pass = 0; pass < passes; pass++) {
@@ -1107,7 +1209,7 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				if (!ns.length) continue;
 				for (let axis = first; axis <= last; axis++) {
 					let sum = 0;
-					for (const n of ns) sum += copy[n * 3 + axis];
+					for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + axis];
 					arr[v * 3 + axis] = copy[v * 3 + axis] * 0.55 + (sum / ns.length) * 0.45;
 				}
 			}
@@ -1115,33 +1217,28 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	};
 	// Mismo target = mismo suavizado. Comparar 57k floats es mucho más barato
 	// que repetir las pasadas sobre la malla.
-	const sameTarget = (a, b) => {
-		if (!a || a.length !== b.length) return false;
-		for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) return false;
-		return true;
-	};
+	const smoothedKeys = new Set(["glutes", "gluteWidth", "gluteHeight", "stomach", "thigh"]);
+	let smoothCache = SMOOTH_CACHE.get(pack);
+	if (!smoothCache) {
+		smoothCache = new Map();
+		SMOOTH_CACHE.set(pack, smoothCache);
+	}
 	const order = keys.filter((k) => targets[k]);
 	for (const k of order) {
-		if (k === "glutes" ||
-			k === "gluteWidth" || k === "gluteHeight" || k === "stomach" || k === "thigh") {
-			if (k === "thigh") {
+		if (smoothedKeys.has(k)) {
+			const raw = targets[k];
+			const cached = smoothCache.get(k);
+			if (cached && sameFloats(cached.raw, raw)) {
+				targets[k] = cached.smooth;
+			} else {
+				const rawCopy = raw.slice();
 				// El muslo necesita más pasadas que el resto: en la unión con la
 				// cadera el desplazamiento lateral cambia de dueño y, con solo dos,
 				// quedaba un escalón visible en la silueta exterior. Seis pasadas
-				// bastan para repartir ese cambio y dejar la curva continua. El
-				// resultado se guarda porque al mover otros sliders el target
-				// crudo no cambia y no hace falta volver a suavizarlo.
-				const cache = THIGH_SMOOTH_CACHE.get(pack);
-				const raw = targets[k];
-				if (cache && sameTarget(cache.raw, raw)) {
-					targets[k] = cache.smooth;
-				} else {
-					const rawCopy = raw.slice();
-					smoothTarget(raw, 6, [0]);
-					THIGH_SMOOTH_CACHE.set(pack, { raw: rawCopy, smooth: raw });
-				}
-			} else {
-				smoothTarget(targets[k]);
+				// bastan para repartir ese cambio y dejar la curva continua.
+				if (k === "thigh") smoothTarget(raw, 6, [0]);
+				else smoothTarget(raw);
+				smoothCache.set(k, { raw: rawCopy, smooth: raw });
 			}
 		}
 		const a = targets[k];
@@ -1151,7 +1248,11 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	// La relajación solo existe si hay una deformación que la necesita. Su
 	// máscara es común a todos los sliders y se precalcula una sola vez.
 	const relaxLobes = (passes) => {
-		const copy = new Float32Array(verts.length);
+		let copy = SMOOTH_SCRATCH.get(pack);
+		if (!copy || copy.length !== verts.length) {
+			copy = new Float32Array(verts.length);
+			SMOOTH_SCRATCH.set(pack, copy);
+		}
 		const active = [];
 		for (let v = 0; v < count; v++) {
 			const i = v * 3, o = v * 4;
@@ -1159,7 +1260,7 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			const t = (y - minY) / span;
 			let regionWeight = 0;
 			for (let k = 0; k < 4; k++) {
-				if (C.glutes.includes(byName.get(skin[o + k]))) regionWeight += weights[o + k];
+				if (F_GLUTES[skin[o + k]]) regionWeight += weights[o + k];
 			}
 			if (regionWeight < 0.3) continue;
 			let fall = 0;
@@ -1181,7 +1282,7 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			for (const { i, blend, ns } of active) {
 				for (let axis = 0; axis < 3; axis++) {
 					let sum = 0;
-					for (const n of ns) sum += copy[n * 3 + axis];
+					for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + axis];
 					const average = sum / ns.length;
 					verts[i + axis] = copy[i + axis] * (1 - blend) + average * blend;
 				}
@@ -1195,7 +1296,6 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 	// acercan a sus vecinos. Si un solo eje está activo, la corrección se limita
 	// a ese eje para no romper la independencia XYZ.
 	const untangleLobes = (maxPasses) => {
-		const accepted = C.glutes;
 		const triangles = [];
 		const reference = rest;
 		const normal = (a, ia, ib, ic) => {
@@ -1213,8 +1313,7 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 			let regionWeight = 0;
 			for (const v of [ia, ib, ic]) {
 				for (let k = 0; k < 4; k++) {
-					const boneName = byName.get(skin[v * 4 + k]);
-					if (accepted.includes(boneName)) regionWeight += weights[v * 4 + k];
+					if (F_GLUTES[skin[v * 4 + k]]) regionWeight += weights[v * 4 + k];
 				}
 			}
 			if (regionWeight < 0.15) continue;
@@ -1242,7 +1341,7 @@ export function buildCustomMorphs(pack, solved, staticData, params = {}) {
 				for (let axis = 0; axis < 3; axis++) {
 					if (!activeAxes[axis]) continue;
 					let sum = 0;
-					for (const n of ns) sum += copy[n * 3 + axis];
+					for (let k = 0; k < ns.length; k++) sum += copy[ns[k] * 3 + axis];
 					const average = sum / ns.length;
 					verts[v * 3 + axis] = copy[v * 3 + axis] * 0.55 + average * 0.45;
 				}

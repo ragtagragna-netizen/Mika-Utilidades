@@ -68,52 +68,151 @@ function referenceFor(pack, params) {
 	return REFERENCES.get(key);
 }
 
-function scaleArrayPoint(array, offset, center, factor) {
-	for (let axis = 0; axis < 3; axis++) {
-		array[offset + axis] = center[axis] + (array[offset + axis] - center[axis]) * factor;
+// ---------------------------------------------------------------------------
+// Máscaras de peso estáticas
+//
+// La edad residual recalcula el cuerpo entero hasta 12 veces por rebuild. Las
+// pertenencias (qué vértex pesa en el torso, la cabeza o cada segmento) solo
+// dependen del skin del pack, no de los sliders ni de la edad, así que se
+// calculan una vez y se guardan como listas de índices + peso. Antes, cada
+// pasada recorría los 19k vértices y comparaba nombres de hueso con
+// startsWith; en presets de edad (edad ≠ 30) eso era el 70-90% del frame y
+// hacía que los sliders fueran a 3-4 fps.
+// ---------------------------------------------------------------------------
+
+const SEGMENT_DESCENDANTS = {
+	upperarm: ["lowerarm_", "hand_", ...FINGERS],
+	lowerarm: ["hand_", ...FINGERS],
+	thigh: ["calf_", "foot_", "ball_"],
+	calf: ["foot_", "ball_"],
+};
+const SEGMENT_KEYS = [];
+for (const segment of Object.keys(SEGMENT_DESCENDANTS)) {
+	for (const side of ["l", "r"]) {
+		SEGMENT_KEYS.push({
+			key: segment + "_" + side,
+			segment,
+			side,
+			chain: [segment + "_", ...SEGMENT_DESCENDANTS[segment]],
+		});
 	}
 }
 
-function scaleUpperBody(vertices, bonePositions, staticData, names, center, factor) {
-	if (Math.abs(factor - 1) < 1e-8) return;
-	const upper = (name) => name === "head" || name === "neck_01" || name.startsWith("spine_") ||
-		name.startsWith("clavicle_") || name.startsWith("upperarm_") || name.startsWith("lowerarm_") ||
-		name.startsWith("hand_") || FINGERS.some((prefix) => name.startsWith(prefix));
-	for (let v = 0; v < vertices.length / 3; v++) {
-		let weight = 0;
+const isUpperBone = (name) => name === "head" || name === "neck_01" || name.startsWith("spine_") ||
+	name.startsWith("clavicle_") || name.startsWith("upperarm_") || name.startsWith("lowerarm_") ||
+	name.startsWith("hand_") || FINGERS.some((prefix) => name.startsWith(prefix));
+
+const MASK_CACHE = new WeakMap();
+
+function weightMasksFor(pack, staticData) {
+	const count = staticData.skinIndices.length / 4;
+	let byCount = MASK_CACHE.get(pack);
+	if (!byCount) {
+		byCount = new Map();
+		MASK_CACHE.set(pack, byCount);
+	}
+	const cached = byCount.get(count);
+	if (cached) return cached;
+
+	const names = pack.bones.map((bone) => bone.name);
+	const skin = staticData.skinIndices;
+	const skinWeights = staticData.skinWeights;
+	const ops = [
+		{ key: "upper", match: isUpperBone },
+		{ key: "head", match: (name) => name === "head" },
+		...SEGMENT_KEYS.map(({ key, chain, side }) => ({
+			key,
+			match: (name) => name.endsWith("_" + side) && chain.some((prefix) => name.startsWith(prefix)),
+		})),
+	];
+	const byBone = names.map((name) => {
+		const ids = [];
+		for (let i = 0; i < ops.length; i++) if (ops[i].match(name)) ids.push(i);
+		return ids;
+	});
+
+	const sums = ops.map(() => new Float64Array(count));
+	for (let v = 0; v < count; v++) {
+		const o = v * 4;
 		for (let k = 0; k < 4; k++) {
-			if (upper(names[staticData.skinIndices[v * 4 + k]])) weight += staticData.skinWeights[v * 4 + k];
-		}
-		if (weight < 0.001) continue;
-		const i = v * 3;
-		for (let axis = 0; axis < 3; axis++) {
-			vertices[i + axis] += (center[axis] + (vertices[i + axis] - center[axis]) * factor - vertices[i + axis]) * weight;
+			const weight = skinWeights[o + k];
+			if (!weight) continue;
+			const ids = byBone[skin[o + k]];
+			for (let j = 0; j < ids.length; j++) sums[ids[j]][v] += weight;
 		}
 	}
-	for (let i = 0; i < names.length; i++) {
-		if (!upper(names[i])) continue;
-		scaleArrayPoint(bonePositions, i * 6, center, factor);
-		scaleArrayPoint(bonePositions, i * 6 + 3, center, factor);
+
+	const masks = {};
+	for (let i = 0; i < ops.length; i++) {
+		const arr = sums[i];
+		let size = 0;
+		for (let v = 0; v < count; v++) if (arr[v] >= 0.001) size++;
+		const indices = new Int32Array(size);
+		const weights = new Float64Array(size);
+		let at = 0;
+		for (let v = 0; v < count; v++) {
+			if (arr[v] >= 0.001) {
+				indices[at] = v;
+				weights[at] = arr[v];
+				at++;
+			}
+		}
+		masks[ops[i].key] = { indices, weights };
+	}
+
+	const upperBones = [];
+	for (let i = 0; i < names.length; i++) if (isUpperBone(names[i])) upperBones.push(i);
+	const entry = {
+		count,
+		names,
+		masks,
+		upperBones,
+		headBoneIndex: names.indexOf("head"),
+		pelvisBoneIndex: names.indexOf("pelvis"),
+		nameSet: new Set(names),
+	};
+	byCount.set(count, entry);
+	return entry;
+}
+
+function scaleMasked(vertices, mask, center, factor) {
+	if (Math.abs(factor - 1) < 1e-8) return;
+	const { indices, weights } = mask;
+	for (let n = 0; n < indices.length; n++) {
+		const i = indices[n] * 3;
+		const weight = weights[n];
+		for (let axis = 0; axis < 3; axis++) {
+			vertices[i + axis] +=
+				(center[axis] + (vertices[i + axis] - center[axis]) * factor - vertices[i + axis]) * weight;
+		}
 	}
 }
 
-function scaleHead(vertices, bonePositions, staticData, names, factor) {
+function scaleBonePoints(bonePositions, boneIndices, center, factor) {
 	if (Math.abs(factor - 1) < 1e-8) return;
-	const index = names.indexOf("head");
-	if (index < 0) return;
-	const center = point(bonePositions, index);
-	for (let v = 0; v < vertices.length / 3; v++) {
-		let weight = 0;
-		for (let k = 0; k < 4; k++) {
-			if (names[staticData.skinIndices[v * 4 + k]] === "head") weight += staticData.skinWeights[v * 4 + k];
-		}
-		if (weight < 0.001) continue;
-		const i = v * 3;
-		for (let axis = 0; axis < 3; axis++) {
-			vertices[i + axis] += (center[axis] + (vertices[i + axis] - center[axis]) * factor - vertices[i + axis]) * weight;
+	for (const index of boneIndices) {
+		for (const tail of [0, 3]) {
+			const o = index * 6 + tail;
+			for (let axis = 0; axis < 3; axis++) {
+				bonePositions[o + axis] = center[axis] + (bonePositions[o + axis] - center[axis]) * factor;
+			}
 		}
 	}
-	scaleArrayPoint(bonePositions, index * 6 + 3, center, factor);
+}
+
+function stretchMasked(vertices, mask, head, axis, length, factor) {
+	if (Math.abs(factor - 1) < 1e-8) return;
+	const { indices, weights } = mask;
+	for (let n = 0; n < indices.length; n++) {
+		const i = indices[n] * 3;
+		const along = (vertices[i] - head[0]) * axis[0] +
+			(vertices[i + 1] - head[1]) * axis[1] +
+			(vertices[i + 2] - head[2]) * axis[2];
+		const amount = Math.max(0, Math.min(length, along)) * (factor - 1) * weights[n];
+		vertices[i] += axis[0] * amount;
+		vertices[i + 1] += axis[1] * amount;
+		vertices[i + 2] += axis[2] * amount;
+	}
 }
 
 function shiftBone(bonePositions, names, name, delta, tail = false) {
@@ -123,7 +222,7 @@ function shiftBone(bonePositions, names, name, delta, tail = false) {
 	for (let axis = 0; axis < 3; axis++) bonePositions[o + axis] += delta[axis];
 }
 
-function stretchSegment(vertices, bonePositions, staticData, names, side, segment, factor) {
+function stretchSegment(vertices, bonePositions, masks, nameSet, names, segment, side, factor) {
 	if (Math.abs(factor - 1) < 1e-8) return;
 	const index = names.indexOf(segment + "_" + side);
 	if (index < 0) return;
@@ -132,37 +231,17 @@ function stretchSegment(vertices, bonePositions, staticData, names, side, segmen
 	const length = Math.max(0.001, distance(head, tail));
 	const axis = tail.map((value, i) => (value - head[i]) / length);
 	const delta = axis.map((value) => value * length * (factor - 1));
-	const descendants = {
-		upperarm: ["lowerarm_", "hand_", ...FINGERS],
-		lowerarm: ["hand_", ...FINGERS],
-		thigh: ["calf_", "foot_", "ball_"],
-		calf: ["foot_", "ball_"],
-	}[segment];
-	const chain = [segment + "_", ...descendants];
+	const descendants = SEGMENT_DESCENDANTS[segment];
 	shiftBone(bonePositions, names, segment + "_" + side, delta, true);
 	for (const prefix of descendants) {
 		for (const suffix of ["01_", "02_", "03_", ""]) {
 			const name = prefix + suffix + side;
-			if (!names.includes(name)) continue;
+			if (!nameSet.has(name)) continue;
 			shiftBone(bonePositions, names, name, delta);
 			shiftBone(bonePositions, names, name, delta, true);
 		}
 	}
-	for (let v = 0; v < vertices.length / 3; v++) {
-		let weight = 0;
-		for (let k = 0; k < 4; k++) {
-			const name = names[staticData.skinIndices[v * 4 + k]] || "";
-			if (chain.some((prefix) => name.startsWith(prefix)) && name.endsWith("_" + side)) {
-				weight += staticData.skinWeights[v * 4 + k];
-			}
-		}
-		if (weight < 0.001) continue;
-		const i = v * 3;
-		const along = (vertices[i] - head[0]) * axis[0] + (vertices[i + 1] - head[1]) * axis[1] +
-			(vertices[i + 2] - head[2]) * axis[2];
-		const amount = Math.max(0, Math.min(length, along)) * (factor - 1) * weight;
-		for (let a = 0; a < 3; a++) vertices[i + a] += axis[a] * amount;
-	}
+	stretchMasked(vertices, masks[segment + "_" + side], head, axis, length, factor);
 }
 
 function refreshLandmarks(solved) {
@@ -185,33 +264,47 @@ export function applyAgeProportions(pack, solved, staticData, params = {}) {
 	if (Math.abs(years - 30) < 1e-8) return;
 	const profile = ageProportionProfile(years);
 	const reference = referenceFor(pack, params);
-	const names = pack.bones.map((bone) => bone.name);
+	const { names, masks, upperBones, headBoneIndex, pelvisBoneIndex, nameSet } =
+		weightMasksFor(pack, staticData);
 	const referenceHeight = heightOf(reference.vertices);
 	const nativeVertices = solved.vertices.slice();
 	const nativeBones = solved.bonePositions.slice();
-	let normalizationHeight = heightOf(nativeVertices);
+	// El reset de cada iteración vuelve siempre a los mismos vértices, así que
+	// esta altura no cambia: se mide una sola vez en lugar de 12.
+	const currentHeight = heightOf(nativeVertices);
+	let normalizationHeight = currentHeight;
+
+	const target = (key, positions) => {
+		const current = key === "trunk" ? trunkLength(positions, names)
+			: key === "head" ? boneLength(positions, names, "head") : boneLength(positions, names, key + "_l");
+		const adult = key === "trunk" ? trunkLength(reference.bonePositions, names)
+			: key === "head" ? boneLength(reference.bonePositions, names, "head") : boneLength(reference.bonePositions, names, key + "_l");
+		return profile[key] * (adult / referenceHeight) * normalizationHeight / Math.max(0.001, current);
+	};
 
 	for (let iteration = 0; iteration < 12; iteration++) {
 		solved.vertices.set(nativeVertices);
 		solved.bonePositions.set(nativeBones);
-		const currentHeight = heightOf(solved.vertices);
-		const target = (key, positions) => {
-			const current = key === "trunk" ? trunkLength(positions, names)
-				: key === "head" ? boneLength(positions, names, "head") : boneLength(positions, names, key + "_l");
-			const adult = key === "trunk" ? trunkLength(reference.bonePositions, names)
-				: key === "head" ? boneLength(reference.bonePositions, names, "head") : boneLength(reference.bonePositions, names, key + "_l");
-			return profile[key] * (adult / referenceHeight) * normalizationHeight / Math.max(0.001, current);
-		};
-		const pelvisIndex = names.indexOf("pelvis");
-		const pelvis = point(solved.bonePositions, pelvisIndex);
-		scaleUpperBody(solved.vertices, solved.bonePositions, staticData, names, pelvis, target("trunk", solved.bonePositions));
+		const pelvis = pelvisBoneIndex >= 0 ? point(solved.bonePositions, pelvisBoneIndex) : [0, 0, 0];
+		const trunkFactor = target("trunk", solved.bonePositions);
+		scaleMasked(solved.vertices, masks.upper, pelvis, trunkFactor);
+		scaleBonePoints(solved.bonePositions, upperBones, pelvis, trunkFactor);
 		for (const segment of ["upperarm", "lowerarm", "thigh", "calf"]) {
 			const factor = target(segment, solved.bonePositions);
 			for (const side of ["l", "r"]) {
-				stretchSegment(solved.vertices, solved.bonePositions, staticData, names, side, segment, factor);
+				stretchSegment(solved.vertices, solved.bonePositions, masks, nameSet, names, segment, side, factor);
 			}
 		}
-		scaleHead(solved.vertices, solved.bonePositions, staticData, names, target("head", solved.bonePositions));
+		const headCenter = headBoneIndex >= 0 ? point(solved.bonePositions, headBoneIndex) : [0, 0, 0];
+		const headFactor = target("head", solved.bonePositions);
+		scaleMasked(solved.vertices, masks.head, headCenter, headFactor);
+		if (headBoneIndex >= 0) {
+			const o = headBoneIndex * 6 + 3;
+			for (let axis = 0; axis < 3; axis++) {
+				solved.bonePositions[o + axis] = headCenter[axis] +
+					(solved.bonePositions[o + axis] - headCenter[axis]) * headFactor;
+			}
+		}
 		normalizationHeight = heightOf(solved.vertices);
 		if (Math.abs(normalizationHeight - currentHeight) < 0.0001) break;
 	}

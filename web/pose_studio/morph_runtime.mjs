@@ -216,17 +216,46 @@ function findNoseIndices(data, vertices, leftEye, rightEye) {
         if (vertices[vertex * 3 + 2] > vertices[selected * 3 + 2]) selected = vertex;
     }
     const selectedOffset = selected * 3;
-    const nearest = [];
+    // Solo interesan los 12 vértices más cercanos: mantener esa lista acotada
+    // evita crear un objeto por vértice y ordenar todo el grupo en cada frame.
+    const limit = 12;
+    const bestVertex = new Int32Array(limit).fill(-1);
+    const bestDistance = new Float64Array(limit).fill(Infinity);
+    let filled = 0;
+    const sortBest = () => {
+        for (let i = 1; i < filled; i++) {
+            const v = bestVertex[i];
+            const d = bestDistance[i];
+            let j = i - 1;
+            while (j >= 0 && (bestDistance[j] > d ||
+                (bestDistance[j] === d && bestVertex[j] > v))) {
+                bestVertex[j + 1] = bestVertex[j];
+                bestDistance[j + 1] = bestDistance[j];
+                j--;
+            }
+            bestVertex[j + 1] = v;
+            bestDistance[j + 1] = d;
+        }
+    };
     for (const vertex of body) {
         const offset = vertex * 3;
         const dx = vertices[offset] - vertices[selectedOffset];
         const dy = vertices[offset + 1] - vertices[selectedOffset + 1];
         const dz = vertices[offset + 2] - vertices[selectedOffset + 2];
         const distance = dx * dx + dy * dy + dz * dz;
-        nearest.push({ vertex, distance });
+        if (filled < limit) {
+            bestVertex[filled] = vertex;
+            bestDistance[filled] = distance;
+            filled++;
+            if (filled === limit) sortBest();
+        } else if (distance < bestDistance[limit - 1] ||
+            (distance === bestDistance[limit - 1] && vertex < bestVertex[limit - 1])) {
+            bestVertex[limit - 1] = vertex;
+            bestDistance[limit - 1] = distance;
+            sortBest();
+        }
     }
-    nearest.sort((a, b) => a.distance - b.distance || a.vertex - b.vertex);
-    return nearest.slice(0, 12).map((entry) => entry.vertex).sort((a, b) => a - b);
+    return Array.from(bestVertex).filter((v) => v >= 0).sort((a, b) => a - b);
 }
 
 function solveLandmarks(data, vertices) {

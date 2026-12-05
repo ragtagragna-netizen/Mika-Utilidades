@@ -5,17 +5,14 @@
 import { app } from "/scripts/app.js";
 import * as THREE from "./vendor/three/three.module.js";
 import { OrbitControls } from "./vendor/three/OrbitControls.js";
-import {
-	loadMorphPack, solveMorph, buildStaticModelData,
-} from "./pose_studio/morph_runtime.mjs";
+import { loadMorphPack } from "./pose_studio/morph_runtime.mjs";
+import { solveCharacterGeometry } from "./pose_studio/solver.mjs";
 import { applyAnatomy, BODY_PRESETS } from "./pose_studio_anatomy.js";
-import { adjustLimbLengthBonePositions, buildCustomMorphs } from "./pose_studio_morphs.js";
 import { attachShoulderCorrectives } from "./pose_studio_pose_correctives.js";
-import { applyAgeProportions } from "./pose_studio_proportions.js";
 import { createPovAnchor, updatePovCamera } from "./pose_studio_pov.js";
 import {
 	BODY_VISIBILITY_KEYS, bodyZoneForBone, createDefaultBodyVisibility,
-	filterVisibleBodyIndices, isVisibleBodyBone,
+	isVisibleBodyBone,
 } from "./pose_studio_visibility.js";
 
 // Rango de desplazamiento del personaje. Antes era ±8 en X/Z y ±3 en Y,
@@ -254,29 +251,27 @@ function characterGeometrySignature(params, visibility) {
 	});
 }
 
-function boundsY(vertices) {
-	let minY = Infinity, maxY = -Infinity;
-	for (let i = 1; i < vertices.length; i += 3) {
-		if (vertices[i] < minY) minY = vertices[i];
-		if (vertices[i] > maxY) maxY = vertices[i];
-	}
-	return { minY, maxY };
-}
-
 // BufferGeometry.computeBoundingBox incluye también vértices huérfanos del
 // índice. Esta caja usa solo triángulos visibles para cámara, selección y gizmo.
+// Recorrer el índice (miles de vértices) en cada frame de arrastre era caro, así
+// que la caja local se cachea y solo se recalcula cuando cambia la geometría.
 function visibleMeshBox(mesh) {
-	const box = new THREE.Box3();
 	const position = mesh.geometry?.attributes?.position;
-	if (!position) return box;
+	if (!position) return new THREE.Box3();
 	const index = mesh.geometry.index?.array;
-	const point = new THREE.Vector3();
-	if (index) {
-		for (const v of index) box.expandByPoint(point.fromBufferAttribute(position, v));
-	} else {
-		for (let v = 0; v < position.count; v++) box.expandByPoint(point.fromBufferAttribute(position, v));
+	const cache = mesh.userData.__visibleBox;
+	if (!cache || cache.version !== position.version || cache.index !== index) {
+		const box = new THREE.Box3();
+		const point = new THREE.Vector3();
+		if (index) {
+			for (const v of index) box.expandByPoint(point.fromBufferAttribute(position, v));
+		} else {
+			for (let v = 0; v < position.count; v++) box.expandByPoint(point.fromBufferAttribute(position, v));
+		}
+		mesh.userData.__visibleBox = { version: position.version, index, box };
+		return box.clone().applyMatrix4(mesh.matrixWorld);
 	}
-	return box.applyMatrix4(mesh.matrixWorld);
+	return cache.box.clone().applyMatrix4(mesh.matrixWorld);
 }
 
 function visibleBoneNames(mesh) {
@@ -364,44 +359,6 @@ function outlineWidthFor(camera, target, viewportPx, px = 1.6) {
 	const dist = Math.max(0.01, camera.position.distanceTo(target));
 	const worldPerPx = 2 * dist * Math.tan((camera.fov * Math.PI) / 360) / Math.max(1, viewportPx);
 	return px * worldPerPx;
-}
-
-function solveCharacterGeometry(pack, params, visibility) {
-	// La firmeza se aplica como traslado rígido de la copa en buildCustomMorphs.
-	// El morph nativo maxfirmness/minfirmness estira la mama (la convierte en
-	// gota al bajar o la despega al subir), así que se neutraliza aquí.
-	const solved = solveMorph(pack, { ...params, firmness: 0.5 });
-	const staticData = buildStaticModelData(pack, solved.includeGenitals);
-	applyAgeProportions(pack, solved, staticData, params);
-	const originalBonePositions = solved.bonePositions.slice();
-	const originalMinY = boundsY(solved.vertices).minY;
-	buildCustomMorphs(pack, solved, staticData, params);
-	const boneNames = pack.bones.map((b) => b.name);
-	adjustLimbLengthBonePositions(solved.bonePositions, boneNames, params.localDeform);
-	const visibleIndices = filterVisibleBodyIndices(
-		staticData.indices, staticData.skinIndices, staticData.skinWeights,
-		boneNames, visibility, pack.genitalIndices);
-	const height = boundsY(solved.vertices);
-	const heightUnits = Math.max(0.001, height.maxY - height.minY);
-
-	// Los pivotes reciben exactamente los mismos residuos que los vértices.
-	const hd = params.localDeform?.height ?? 0.5;
-	const hExtra = hd > 1 ? hd - 1 : hd < 0 ? hd : 0;
-	const hStretch = 1 + hExtra * 0.22;
-	if (hStretch !== 1) {
-		for (let i = 0; i < solved.bonePositions.length; i += 6) {
-			solved.bonePositions[i + 1] += (originalBonePositions[i + 1] - originalMinY) * (hStretch - 1);
-			solved.bonePositions[i + 4] += (originalBonePositions[i + 4] - originalMinY) * (hStretch - 1);
-		}
-	}
-	const wStretch = 1 + ((params.localDeform?.width ?? 0.5) - 0.5) * 0.45;
-	if (wStretch !== 1) {
-		for (let i = 0; i < solved.bonePositions.length; i += 6) {
-			solved.bonePositions[i] += originalBonePositions[i] * (wStretch - 1);
-			solved.bonePositions[i + 3] += originalBonePositions[i + 3] * (wStretch - 1);
-		}
-	}
-	return { solved, staticData, visibleIndices, height, heightUnits };
 }
 
 function buildCharacter(pack, params, pose, visibility = {}, previous = null) {
@@ -1465,7 +1422,9 @@ export async function openPoseStudio3D(node) {
 			const c = state.characters[i];
 			if (c) slot.pose = capturePose(c);
 		});
-		node.properties.mikaPoseStudio3D = JSON.parse(JSON.stringify(st));
+		// `st` ya ES node.properties.mikaPoseStudio3D y las poses son arrays
+		// planos: clonarlo con JSON en cada evento de slider solo añadía trabajo
+		// al hilo principal durante el arrastre.
 	};
 	const visibilityInputs = [];
 	const syncVisibilityControls = () => {
