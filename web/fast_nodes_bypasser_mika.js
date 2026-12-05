@@ -5,6 +5,9 @@ const MAX_SLOTS = 20;
 const OFF_MODE = 4; // bypass
 const TICK_MS = 400;
 
+// Altura de fila de slot de LiteGraph (20 en el frontend actual).
+const slotHeight = () => globalThis.LiteGraph?.NODE_SLOT_HEIGHT ?? 20;
+
 app.registerExtension({
 	name: "Mika.FastNodesBypasser",
 
@@ -269,6 +272,56 @@ app.registerExtension({
 			return node.title || node.type || `Node ${node.id}`;
 		}
 
+		// Los slots input_i conservan su nombre interno (input_N) para que el
+		// resto de la lógica siga localizándolos, pero muestran el título del
+		// nodo conectado como label (igual que rgthree). Cuando los slots están
+		// ocultos se deja el label en blanco para que no se solapen al colapsar.
+		function refreshInputSlotLabels(node) {
+			const hide = node._mikaHideInputs === true;
+
+			for (let i = 0; i < MAX_SLOTS; i++) {
+				const connected = getNodeConnectedAtInput(node, i);
+				const name = connected ? getNodeDisplayName(connected) : "";
+
+				const idx = findInputIndex(node, inputSlotName(i));
+				if (idx >= 0) {
+					const label = hide ? " " : name;
+					if (node.inputs[idx].label !== label) {
+						node.inputs[idx].label = label;
+					}
+				}
+
+				// El label del slot-widget también cuenta para el ancho que
+				// calcula computeSize; así la fila "Enable ..." no se solapa
+				// con el valor yes/no.
+				const toggleIdx = findInputIndex(node, toggleSlotName(i));
+				if (toggleIdx >= 0) {
+					const toggleLabel = name ? `Enable ${name}` : "";
+					if (node.inputs[toggleIdx].label !== toggleLabel) {
+						node.inputs[toggleIdx].label = toggleLabel;
+					}
+				}
+			}
+		}
+
+		// Ajusta el tamaño del nodo usando computeSize, que ya descuenta las
+		// filas colapsadas cuando _mikaHideInputs está activo.
+		function applySize(node) {
+			let w = Math.max(node.size?.[0] || 200, 200);
+			let h = 36;
+
+			if (typeof node.computeSize === "function") {
+				const size = node.computeSize();
+				if (size && size.length >= 2) {
+					if (Number.isFinite(size[0])) w = Math.max(w, size[0]);
+					if (Number.isFinite(size[1])) h = size[1];
+				}
+			}
+
+			node.setSize([w, Math.max(h, 36)]);
+			node.setDirtyCanvas(true, true);
+		}
+
 		// ------------------------------------------------------------
 		// Gestión dinámica de inputs
 		// ------------------------------------------------------------
@@ -289,9 +342,10 @@ app.registerExtension({
 				}
 			}
 
-			const desired = showInputs
-				? Math.max(lastConnected + 2, 1)
-				: Math.max(lastConnected + 1, 0);
+			// Mantener siempre un input extra libre al final (también con los
+			// slots ocultos) para poder soltar una conexión nueva sin tener que
+			// volver a mostrar los slots. Al colapsar no ocupa altura extra.
+			const desired = Math.max(lastConnected + 2, 1);
 
 			// Eliminar inputs input_i sobrantes.
 			for (let i = MAX_SLOTS - 1; i >= desired; i--) {
@@ -333,6 +387,8 @@ app.registerExtension({
 					widget.hidden = !targetConnected;
 				}
 			}
+
+			refreshInputSlotLabels(node);
 		}
 
 		// ------------------------------------------------------------
@@ -362,6 +418,7 @@ app.registerExtension({
 
 				const newEntry = {
 					toggleSlot: toggleName,
+					inputSlot: inputSlotName(i),
 					nodeId: connectedNode.id,
 					nodeName: displayName,
 					_active: currentState,
@@ -374,7 +431,10 @@ app.registerExtension({
 
 				if (widget) {
 					widget.hidden = false;
-					widget.label = displayName;
+					widget.label = `Enable ${displayName}`;
+					if (!widget.options) widget.options = {};
+					widget.options.on = "yes";
+					widget.options.off = "no";
 
 					const toggleValue = getToggleValue(node, toggleName);
 					widget.value = toggleValue !== undefined ? toggleValue : currentState;
@@ -411,42 +471,73 @@ app.registerExtension({
 
 			syncApply(node, node._mikaNodeMapping, false);
 
-			const visibleWidgets = (node.widgets || []).filter((w) => !w.hidden);
-			const h = Math.max(visibleWidgets.length * 20 + 6, 36);
-			const w = Math.max(node.size?.[0] || 200, 200);
-
-			node.setSize([w, h]);
-			node.setDirtyCanvas(true, true);
-
-			// ensureInputs después de ocultar/mostrar widgets, para que la
-			// decisión keepSlot use el estado final de los widgets.
+			// ensureInputs antes de medir, para que la decisión keepSlot use el
+			// estado final de los widgets y _mikaHideInputs esté actualizado.
 			ensureInputs(node);
+			applySize(node);
 		}
 
 		// ------------------------------------------------------------
-		// Ocultar sockets de entrada cuando show_inputs está apagado
+		// Colapsar los slots de entrada cuando show_inputs está apagado.
+		// Se imita "Collapse Connections" de rgthree: todas las entradas
+		// comparten la primera fila (un único punto) y computeSize descuenta
+		// las filas sobrantes para que no quede un hueco vacío.
 		// ------------------------------------------------------------
 
-		const baseDrawSlots = nodeType.prototype.drawSlots;
-		if (typeof baseDrawSlots === "function") {
-			nodeType.prototype.drawSlots = function (ctx, opts) {
-				if (!this._mikaHideInputs) {
-					return baseDrawSlots.call(this, ctx, opts);
-				}
+		const baseComputeSize = nodeType.prototype.computeSize;
+		if (typeof baseComputeSize === "function") {
+			nodeType.prototype.computeSize = function (out) {
+				const size = baseComputeSize.call(this, out);
 
-				const inputSlots = this._concreteInputs;
+				if (this._mikaHideInputs && size && size.length >= 2) {
+					const inputCount = (this.inputs || []).filter(
+						(i) => !i.widget && !i.pos
+					).length;
+					const outputCount = (this.outputs || []).filter(
+						(o) => !o.pos
+					).length;
+					const rows = Math.max(inputCount, outputCount, 1) - 1;
 
-				if (Array.isArray(inputSlots) && inputSlots.length) {
-					this._concreteInputs = [];
-
-					try {
-						return baseDrawSlots.call(this, ctx, opts);
-					} finally {
-						this._concreteInputs = inputSlots;
+					if (rows > 0) {
+						size[1] = Math.max(size[1] - rows * slotHeight(), 0);
 					}
 				}
 
-				return baseDrawSlots.call(this, ctx, opts);
+				return size;
+			};
+		}
+
+		const baseGetInputPos = nodeType.prototype.getInputPos;
+		if (typeof baseGetInputPos === "function") {
+			nodeType.prototype.getInputPos = function (slot) {
+				const input = this.inputs?.[slot];
+
+				if (this._mikaHideInputs && input && !input.widget && !input.pos) {
+					const h = slotHeight();
+					return [
+						this.pos[0] + h * 0.5,
+						this.pos[1] + h * 0.7 + (this.constructor.slot_start_y || 0),
+					];
+				}
+
+				return baseGetInputPos.call(this, slot);
+			};
+		}
+
+		const baseGetConnectionPos = nodeType.prototype.getConnectionPos;
+		if (typeof baseGetConnectionPos === "function") {
+			nodeType.prototype.getConnectionPos = function (isInput, slot, out) {
+				const input = isInput ? this.inputs?.[slot] : null;
+
+				if (this._mikaHideInputs && input && !input.widget && !input.pos) {
+					out = out || [0, 0];
+					const h = slotHeight();
+					out[0] = this.pos[0] + h * 0.5;
+					out[1] = this.pos[1] + h * 0.7 + (this.constructor.slot_start_y || 0);
+					return out;
+				}
+
+				return baseGetConnectionPos.apply(this, arguments);
 			};
 		}
 
@@ -465,6 +556,7 @@ app.registerExtension({
 			if (currentShow !== node._mikaPrevShowInputs) {
 				node._mikaPrevShowInputs = currentShow;
 				ensureInputs(node);
+				applySize(node);
 				dirty = true;
 			}
 
@@ -479,14 +571,32 @@ app.registerExtension({
 
 				const actualState = isNodeTarget(targetNode);
 
-				// Refrescar label ante renombres del target.
+				// Refrescar labels ante renombres del target.
 				const liveName = getNodeDisplayName(targetNode);
 				if (entry.nodeName !== liveName) entry.nodeName = liveName;
+
 				const w = node.widgets?.find(
 					(w) => cleanName(w.name) === entry.toggleSlot
 				);
-				if (w && w.label !== liveName) {
-					w.label = liveName;
+				const enableLabel = `Enable ${liveName}`;
+				if (w && w.label !== enableLabel) {
+					w.label = enableLabel;
+					dirty = true;
+				}
+
+				const inputSlot = entry.inputSlot || entry.toggleSlot.replace("toggle_", "input_");
+				const inputIdx = findInputIndex(node, inputSlot);
+				if (inputIdx >= 0) {
+					const inputLabel = node._mikaHideInputs ? " " : liveName;
+					if (node.inputs[inputIdx].label !== inputLabel) {
+						node.inputs[inputIdx].label = inputLabel;
+						dirty = true;
+					}
+				}
+
+				const toggleIdx = findInputIndex(node, entry.toggleSlot);
+				if (toggleIdx >= 0 && node.inputs[toggleIdx].label !== enableLabel) {
+					node.inputs[toggleIdx].label = enableLabel;
 					dirty = true;
 				}
 
@@ -647,6 +757,7 @@ app.registerExtension({
 						if (!this.properties) this.properties = {};
 						this.properties._mikaShowInputs = this._mikaShowInputs;
 						ensureInputs(this);
+						applySize(this);
 						this.setDirtyCanvas(true, true);
 					},
 				});

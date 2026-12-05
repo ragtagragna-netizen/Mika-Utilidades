@@ -33,6 +33,22 @@ app.registerExtension({
       return g;
     }
 
+    // Medición de texto para que la fila "Enable <grupo>" no se solape con
+    // el valor yes/no en nodos con títulos largos.
+    let measureCtx = null;
+    function measureLabel(text) {
+      if (!measureCtx) {
+        try {
+          measureCtx = document.createElement("canvas").getContext("2d");
+        } catch (e) {
+          measureCtx = null;
+        }
+      }
+      if (!measureCtx) return String(text).length * 8;
+      measureCtx.font = "14px Inter, sans-serif";
+      return measureCtx.measureText(String(text)).width;
+    }
+
     // Grupos visibles según el filtro, en orden y acotados a MAX_SLOTS.
     function getVisibleGroups(node, graph) {
       const groups = graph?._groups || [];
@@ -149,7 +165,10 @@ app.registerExtension({
         const widget = node.widgets?.find((w) => w.name === slotName);
         if (widget) {
           widget.hidden = false;
-          widget.label = group.title;
+          widget.label = `Enable ${group.title}`;
+          if (!widget.options) widget.options = {};
+          widget.options.on = "yes";
+          widget.options.off = "no";
           widget.value = bypassed;
           widget.callback = (value) => {
             const entry = node._mikaGroupMapping?.find((m) => m.slot === slotName);
@@ -173,7 +192,11 @@ app.registerExtension({
       syncApply(node, node._mikaGroupMapping, false);
       const visibleCount = (node.widgets || []).filter((w) => !w.hidden).length;
       const h = Math.max(visibleCount * 20 + 6, 36);
-      const w = Math.max(node.size?.[0] || 200, 200);
+      const maxLabel = visibleGroups.reduce(
+        (max, g) => Math.max(max, measureLabel(`Enable ${g.title}`)),
+        0
+      );
+      const w = Math.max(node.size?.[0] || 200, 200, maxLabel + 80);
       node.setSize([w, h]);
       node.setDirtyCanvas(true, true);
     }
