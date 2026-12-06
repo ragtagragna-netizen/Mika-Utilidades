@@ -27,15 +27,6 @@
       "slope_1": 0.19,
       "slope_2": 0.16
     },
-    "Fav2 AniV1": {
-      "start": 1.0,
-      "middle": 0.45,
-      "end": 0.0,
-      "pivot_1": 0.55,
-      "pivot_2": 0.35,
-      "slope_1": 0.15,
-      "slope_2": 0.12
-    },
     "Fav AniV1": {
       "start": 1.0,
       "middle": 0.5,
@@ -51,6 +42,24 @@
       "end": 0.0,
       "pivot_1": 0.55,
       "pivot_2": 0.4,
+      "slope_1": 0.15,
+      "slope_2": 0.12
+    },
+    "Mi FAV 1 v1.0b": {
+      "start": 1.0,
+      "middle": 0.5,
+      "end": 0.0,
+      "pivot_1": 0.5,
+      "pivot_2": 0.4,
+      "slope_1": 0.15,
+      "slope_2": 0.12
+    },
+    "Mi FAV 2 V1.0b": {
+      "start": 1.0,
+      "middle": 0.45,
+      "end": 0.0,
+      "pivot_1": 0.55,
+      "pivot_2": 0.35,
       "slope_1": 0.15,
       "slope_2": 0.12
     }
